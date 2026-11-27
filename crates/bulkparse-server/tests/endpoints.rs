@@ -1,0 +1,402 @@
+//! Endpoint tests against the in-process router. The real parser runs in
+//! child processes started from this package's binary (`worker` subcommand);
+//! hang/crash faults use the pool's test-only Python protocol peer.
+use axum::body::Body;
+use axum::http::{header, Request, StatusCode};
+use axum::Router;
+use bulkparse_server::{router, App, Config};
+use http_body_util::BodyExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tower::ServiceExt;
+
+fn config() -> Config {
+    Config {
+        host: "127.0.0.1".into(),
+        port: 0,
+        worker: env!("CARGO_BIN_EXE_bulkparse-server").into(),
+        worker_args: vec!["worker".into()],
+        workers: 1,
+        queue: 2,
+        deadline: Duration::from_secs(30),
+        max_upload_bytes: 4 * 1024 * 1024,
+        max_response_bytes: 64 * 1024 * 1024,
+        max_jobs_per_worker: 100,
+        retry_after_secs: 7,
+        temp_dir: std::env::temp_dir(),
+        warm_up: false,
+    }
+}
+
+/// The pool's fault peer: a file named `hang` never finishes, `crash` exits.
+fn fault_config() -> Config {
+    let mut c = config();
+    c.worker = "python3".into();
+    c.worker_args = vec![Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../bulkparse-pool/tests/fault_worker.py")
+        .to_str()
+        .unwrap()
+        .into()];
+    c
+}
+
+fn fixture(name: &str) -> Vec<u8> {
+    std::fs::read(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures")
+            .join(name),
+    )
+    .unwrap()
+}
+
+fn multipart(filename: &str, bytes: &[u8], fields: &[(&str, &str)]) -> (String, Vec<u8>) {
+    let boundary = "bulkparse-test-boundary-7d1f";
+    let mut body = Vec::new();
+    for (name, value) in fields {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    (format!("multipart/form-data; boundary={boundary}"), body)
+}
+
+fn upload(uri: &str, filename: &str, bytes: &[u8]) -> Request<Body> {
+    let (content_type, body) = multipart(filename, bytes, &[]);
+    Request::post(uri)
+        .header(header::CONTENT_TYPE, content_type)
+        .body(Body::from(body))
+        .unwrap()
+}
+
+struct Reply {
+    status: StatusCode,
+    headers: axum::http::HeaderMap,
+    body: Vec<u8>,
+}
+
+impl Reply {
+    fn json(&self) -> serde_json::Value {
+        serde_json::from_slice(&self.body)
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&self.body)))
+    }
+}
+
+async fn send(app: &Router, request: Request<Body>) -> Reply {
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
+        .to_vec();
+    Reply {
+        status,
+        headers,
+        body,
+    }
+}
+
+async fn get(app: &Router, uri: &str) -> Reply {
+    send(app, Request::get(uri).body(Body::empty()).unwrap()).await
+}
+
+fn start(config: Config) -> (Arc<App>, Router) {
+    let app = App::new(config).unwrap();
+    (app.clone(), router(app))
+}
+
+fn assert_versioned(reply: &Reply) {
+    let build = reply.headers["x-bulkparse-version"].to_str().unwrap();
+    assert!(build.starts_with(env!("CARGO_PKG_VERSION")), "{build}");
+    assert!(reply.headers.contains_key("x-request-id"));
+}
+
+#[tokio::test]
+async fn health_is_up_and_versioned() {
+    let (_, app) = start(config());
+    let reply = get(&app, "/health").await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.json()["status"], "ok");
+    assert_versioned(&reply);
+}
+
+#[tokio::test]
+async fn ready_waits_for_a_working_worker() {
+    let mut c = config();
+    c.warm_up = true;
+    let (state, app) = start(c);
+    let reply = get(&app, "/ready").await;
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(reply.json()["reason"], "warming_up");
+    tokio::time::timeout(Duration::from_secs(30), state.warm_up())
+        .await
+        .unwrap();
+    let reply = get(&app, "/ready").await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.json());
+    assert_versioned(&reply);
+}
+
+#[tokio::test]
+async fn parse_returns_the_cli_parse_result_plus_server_info() {
+    let (_, app) = start(config());
+    let bytes = fixture("hello.md");
+    let reply = send(
+        &app,
+        Request::post("/v1/parse")
+            .header("x-request-id", "req-42")
+            .header(header::CONTENT_TYPE, multipart("hello.md", &bytes, &[]).0)
+            .body(Body::from(multipart("hello.md", &bytes, &[]).1))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_versioned(&reply);
+    assert_eq!(reply.headers["x-request-id"], "req-42");
+    let mut body = reply.json();
+    let server = body.as_object_mut().unwrap().remove("server").unwrap();
+    assert_eq!(server["request_id"], "req-42");
+    assert_eq!(server["version"], env!("CARGO_PKG_VERSION"));
+    assert!(server["elapsed_ms"].as_f64().unwrap() > 0.);
+    assert!(server["git_sha"].as_str().is_some_and(|s| !s.is_empty()));
+    // Identical to what the library (and so the CLI with --to json) produces.
+    let mut options = bulkparse::Options::default();
+    options.limits.max_input_bytes = 4 * 1024 * 1024;
+    let expected = bulkparse::Parser::new(options)
+        .parse_bytes(&bytes, Some("hello.md"))
+        .unwrap();
+    assert_eq!(body, serde_json::to_value(&expected).unwrap());
+    assert_eq!(body["status"], "complete");
+}
+
+#[tokio::test]
+async fn pdf_partial_results_are_200_with_partial_status() {
+    let (_, app) = start(config());
+    let reply = send(
+        &app,
+        Request::post("/v1/parse")
+            .header(header::CONTENT_TYPE, "application/pdf")
+            .body(Body::from(fixture("native-and-empty.pdf")))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    let body = reply.json();
+    assert_eq!(body["status"], "partial");
+    assert_eq!(reply.headers["x-bulkparse-status"], "partial");
+    assert!(body["document"]["blocks"][0]["source"]["page"].is_number());
+    assert!(body["pdf_inspection"]["page_count"].is_number());
+}
+
+#[tokio::test]
+async fn markdown_output_and_form_options() {
+    let (_, app) = start(config());
+    let (content_type, body) =
+        multipart("hello.md", &fixture("hello.md"), &[("output", "markdown")]);
+    let reply = send(
+        &app,
+        Request::post("/v1/parse")
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from(body))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert!(reply.headers[header::CONTENT_TYPE]
+        .to_str()
+        .unwrap()
+        .starts_with("text/markdown"));
+    assert!(String::from_utf8(reply.body.clone()).unwrap().contains('#'));
+    assert_versioned(&reply);
+}
+
+#[tokio::test]
+async fn oversized_uploads_are_413() {
+    let mut c = config();
+    c.max_upload_bytes = 1024;
+    let (_, app) = start(c);
+    let big = vec![b'a'; 4096];
+    let reply = send(&app, upload("/v1/parse", "big.txt", &big)).await;
+    assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(reply.json()["code"], "too_large");
+    assert_versioned(&reply);
+    // Without Content-Length the streamed byte count still enforces the limit.
+    let reply = send(
+        &app,
+        Request::post("/v1/parse?filename=big.txt")
+            .header(header::CONTENT_TYPE, "text/plain")
+            .body(Body::from_stream(futures_stream(big)))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+fn futures_stream(
+    bytes: Vec<u8>,
+) -> impl futures_util::Stream<Item = Result<Vec<u8>, std::io::Error>> {
+    let chunks: Vec<_> = bytes.chunks(512).map(|c| Ok(c.to_vec())).collect();
+    futures_util::stream::iter(chunks)
+}
+
+#[tokio::test]
+async fn unsupported_malformed_and_bad_parameters_are_4xx() {
+    let (_, app) = start(config());
+    let reply = send(&app, upload("/v1/parse", "x.xyz", b"random \x00\x01 bytes")).await;
+    assert_eq!(reply.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert_eq!(reply.json()["code"], "unsupported_format");
+    let reply = send(&app, upload("/v1/parse", "bad.pdf", b"%PDF-1.4\ngarbage")).await;
+    assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(reply.json()["code"], "malformed");
+    for uri in [
+        "/v1/parse?output=xml",
+        "/v1/parse?pages=1-3",
+        "/v1/parse?nope=1",
+    ] {
+        let reply = send(&app, upload(uri, "hello.md", b"# Hi")).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{uri}");
+        assert_eq!(reply.json()["code"], "bad_request");
+    }
+    let reply = send(
+        &app,
+        Request::post("/v1/parse")
+            .header(header::CONTENT_TYPE, multipart("a", b"", &[]).0)
+            .body(Body::from("--bulkparse-test-boundary-7d1f--\r\n"))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+}
+
+async fn wait_for(app: &Router, field: &str, value: u64) {
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        if get(app, "/metrics").await.json()[field].as_u64() == Some(value) {
+            return;
+        }
+        assert!(Instant::now() < end, "{field} never reached {value}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn deadline_is_504() {
+    let (_, app) = start(fault_config());
+    let started = Instant::now();
+    let reply = send(&app, upload("/v1/parse?deadline_ms=300", "hang", b"x")).await;
+    assert_eq!(reply.status, StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(reply.json()["code"], "deadline_exceeded");
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_versioned(&reply);
+}
+
+#[tokio::test]
+async fn a_full_queue_is_503_with_retry_after() {
+    let mut c = fault_config();
+    c.queue = 1;
+    let (_, app) = start(c);
+    let busy = |app: Router| {
+        tokio::spawn(
+            async move { send(&app, upload("/v1/parse?deadline_ms=3000", "hang", b"x")).await },
+        )
+    };
+    let first = busy(app.clone());
+    wait_for(&app, "active", 1).await;
+    let second = busy(app.clone());
+    wait_for(&app, "queued", 1).await;
+    let ready = get(&app, "/ready").await;
+    assert_eq!(ready.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(ready.json()["reason"], "queue_full");
+    let reply = send(&app, upload("/v1/parse", "hello.md", b"# Hi")).await;
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(reply.headers[header::RETRY_AFTER], "7");
+    assert_eq!(reply.json()["code"], "queue_full");
+    assert_versioned(&reply);
+    assert_eq!(get(&app, "/metrics").await.json()["rejected_busy"], 1);
+    for task in [first, second] {
+        assert_eq!(task.await.unwrap().status, StatusCode::GATEWAY_TIMEOUT);
+    }
+}
+
+#[tokio::test]
+async fn a_worker_crash_is_500_and_the_server_keeps_serving() {
+    let (_, app) = start(fault_config());
+    let reply = send(&app, upload("/v1/parse", "crash", b"x")).await;
+    assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(reply.json()["code"], "worker_failed");
+    assert_eq!(get(&app, "/health").await.status, StatusCode::OK);
+    // The next job reaches a replacement worker (the fault peer answers
+    // every ordinary file with this marker).
+    let reply = send(&app, upload("/v1/parse", "next.md", b"# Hi")).await;
+    assert!(
+        String::from_utf8_lossy(&reply.body).contains("test peer processed request"),
+        "{}",
+        String::from_utf8_lossy(&reply.body)
+    );
+    let metrics = get(&app, "/metrics").await.json();
+    assert_eq!(metrics["worker_failures"], 1);
+    assert_eq!(metrics["worker_starts"], 2);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_killed_real_worker_is_replaced_transparently() {
+    let (_, app) = start(config());
+    let bytes = fixture("hello.md");
+    assert_eq!(
+        send(&app, upload("/v1/parse", "a.md", &bytes)).await.status,
+        StatusCode::OK
+    );
+    let pid = get(&app, "/metrics").await.json()["worker_pids"][0]
+        .as_u64()
+        .unwrap();
+    let killed = std::process::Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let reply = send(&app, upload("/v1/parse", "b.md", &bytes)).await;
+    assert_eq!(
+        reply.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&reply.body)
+    );
+    assert_eq!(reply.json()["status"], "complete");
+    assert_eq!(get(&app, "/metrics").await.json()["worker_starts"], 2);
+}
+
+#[tokio::test]
+async fn multipart_uploads_above_two_megabytes_are_accepted() {
+    let (_, app) = start(config());
+    let mut text = String::from("# Large\n\n");
+    while text.len() < 3 * 1024 * 1024 {
+        text.push_str("A paragraph of protocol text that repeats to make a large upload.\n\n");
+    }
+    let reply = send(
+        &app,
+        upload("/v1/parse?output=markdown", "large.md", text.as_bytes()),
+    )
+    .await;
+    assert_eq!(
+        reply.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&reply.body[..200.min(reply.body.len())])
+    );
+}

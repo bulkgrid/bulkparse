@@ -1,0 +1,11 @@
+# Allowlist: the server image only needs the Cargo workspace sources.
+*
+!Cargo.toml
+!Cargo.lock
+!crates/
+!bindings/
+**/target/
+**/node_modules/
+**/__pycache__/
+**/.venv/
+crates/*/tests/

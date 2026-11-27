@@ -427,6 +427,7 @@ BulkParse is ready to evaluate and build against, with these boundaries:
 | [Implementation notes](docs/implementation-notes.md) | Detailed scope, options and limits |
 | [PDF inspection](docs/pdf-inspection.md) | Page classification and OCR routing |
 | [Worker pool](docs/worker-pool.md) | Bounded native processing and lifecycle management |
+| [HTTP server](crates/bulkparse-server/README.md) | `POST /v1/parse` service and container image on top of the worker pool |
 | [Validation](docs/validation.md) | Validation commands and platform coverage |
 | [Roadmap](docs/roadmap.md) | Planned development |
 | [Contributing](CONTRIBUTING.md) | Development workflow |

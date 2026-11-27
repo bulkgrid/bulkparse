@@ -1,0 +1,26 @@
+[package]
+name = "bulkparse-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "HTTP service for BulkParse on top of the bounded process pool"
+publish = false
+
+[[bin]]
+name = "bulkparse-server"
+path = "src/main.rs"
+
+[dependencies]
+bulkparse = { workspace = true, features = ["docx", "pdf", "office"] }
+bulkparse-pool = { path = "../bulkparse-pool" }
+serde.workspace = true
+serde_json.workspace = true
+tempfile = "3"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "multipart", "query"] }
+http-body-util = "0.1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "fs", "io-util"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+futures-util = { version = "0.3", default-features = false }

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add `bulkparse-server`, an HTTP service (`POST /v1/parse`, `/health`, `/ready`, `/metrics`) on top of the worker pool. It returns the CLI's ParseResult JSON plus a `server` object with timings and build identity, enforces upload size, queue and deadline limits, and ships as a single-binary distroless image. `bulkparse_pool::worker::run` exposes the worker loop so hosts can embed it.
 - PDF: decode simple TrueType fonts without an `/Encoding` entry as WinAnsi. Word/Ghostscript subsets no longer drop right single quotes (`Alzheimer’s`), curly double quotes or en/em dashes, and straight apostrophes are no longer turned into U+2019.
 - PDF: keep evident compounds hyphenated across a line break together (`ADAS-` / `Cog` → `ADAS-Cog`, `12-` / `week` → `12-week`) instead of leaving a line break inside the word. The printed hyphen is kept. Ambiguous lowercase breaks (typeset `compati-` / `bility`) keep the printed line break. A soft hyphen at a line end is removed.
 - PDF: decode fonts whose dictionary omits the required `/Type /Font` entry instead of dropping their text. One public protocol lost 98% of its text to this.
