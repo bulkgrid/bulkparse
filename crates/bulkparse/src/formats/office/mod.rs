@@ -505,6 +505,7 @@ fn build_unmerged_values(
                 let block = Block {
                     id: crate::block_id(next_id),
                     source: source.clone(),
+                    furniture: None,
                     content: BlockContent::Paragraph {
                         inlines: vec![Inline::text(text)],
                     },
@@ -606,6 +607,7 @@ fn write_unmerged_values(
                 let block = Block {
                     id: crate::block_id(next_id),
                     source: source.clone(),
+                    furniture: None,
                     content: BlockContent::Paragraph {
                         inlines: vec![Inline::text(text)],
                     },
@@ -700,6 +702,7 @@ impl TableContent for PendingText {
                     cell: Some(position.1),
                     ..src.clone()
                 },
+                furniture: None,
                 content: BlockContent::Paragraph {
                     inlines: vec![Inline::text(self.text)],
                 },
@@ -776,6 +779,7 @@ impl TableContent for PendingBlocks {
                 cell: Some(position.1),
                 ..src.clone()
             },
+            furniture: None,
             content: BlockContent::Paragraph { inlines },
         }]
     }

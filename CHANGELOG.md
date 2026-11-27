@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- PDF: decode simple TrueType fonts without an `/Encoding` entry as WinAnsi. Word/Ghostscript subsets no longer drop right single quotes (`Alzheimer’s`), curly double quotes or en/em dashes, and straight apostrophes are no longer turned into U+2019.
+- PDF: keep evident compounds hyphenated across a line break together (`ADAS-` / `Cog` → `ADAS-Cog`, `12-` / `week` → `12-week`) instead of leaving a line break inside the word. The printed hyphen is kept. Ambiguous lowercase breaks (typeset `compati-` / `bility`) keep the printed line break. A soft hyphen at a line end is removed.
+- PDF: keep an outline number with its title when a tab stop separates them (`4.` ⇥ `STUDY DESIGN` → heading `4. STUDY DESIGN`).
+- PDF: mark running page headers and footers with a new optional block field `furniture` (`page_header` / `page_footer`), detected from text repeated at the top or bottom page edge on at least three pages. Markdown still renders them but never joins them with body text across pages. Rust code that builds `Block` with a struct literal must add `furniture: None`.
+
 ## 0.1.4 — 2026-11-22
 
 - Always render tables as GFM pipe tables across document formats and streaming output. Add empty headers where needed, retain merged-cell positions as blank cells, and flatten nested/block content into readable inline cell text. Structured JSON preserves spans, headers, and original blocks.

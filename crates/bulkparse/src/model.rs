@@ -128,8 +128,22 @@ pub struct Document {
 pub struct Block {
     pub id: String,
     pub source: Source,
+    /// Set on repeated page-edge content such as running headers, footers and
+    /// page numbers. Omitted for body content. Markdown still renders these
+    /// blocks; structured consumers can skip them to read only the body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub furniture: Option<Furniture>,
     #[serde(flatten)]
     pub content: BlockContent,
+}
+
+/// Page furniture: content repeated at the top or bottom of pages rather than
+/// part of the document's reading flow (cf. Docling's furniture layer).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Furniture {
+    PageHeader,
+    PageFooter,
 }
 
 // Typed fields decode nested tables directly instead of buffering an entire
@@ -141,6 +155,8 @@ impl<'de> Deserialize<'de> for Block {
         struct Wire {
             id: String,
             source: Source,
+            #[serde(default)]
+            furniture: Option<Furniture>,
             #[serde(rename = "type")]
             kind: String,
             #[serde(default, deserialize_with = "compact_optional_vec")]
@@ -206,6 +222,7 @@ impl<'de> Deserialize<'de> for Block {
         Ok(Self {
             id: w.id,
             source: w.source,
+            furniture: w.furniture,
             content,
         })
     }

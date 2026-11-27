@@ -18,11 +18,15 @@ mod unicode;
 fn malformed(error: impl std::fmt::Display) -> Error {
     Error::Malformed(error.to_string())
 }
+/// Blocks of one page, the index of a bottom callout, and the indices of
+/// blocks found at the top (`true`) or bottom page edge.
+type PageBlocks = (Vec<Block>, Option<usize>, Vec<(usize, bool)>);
+
 fn page_blocks(
     mut page: positioned::Page,
     source: Source,
     ctx: &mut Context<'_>,
-) -> Result<(Vec<Block>, Option<usize>), Error> {
+) -> Result<PageBlocks, Error> {
     // Single-page exports can retain entire neighbouring pages outside the
     // inherited CropBox/MediaBox. They are not visible reading-order content.
     // Keep overlapping and rotated glyphs conservatively; inspection still
@@ -103,10 +107,19 @@ fn page_blocks(
     let pieces = layout::arrange(glyphs, &tables, &page.image_coverage, ctx)?;
     let mut blocks = Vec::new();
     let mut callout = None;
+    let mut edges = Vec::new();
     for piece in pieces {
         match piece {
             layout::Piece::CalloutStart => callout = Some(blocks.len()),
-            layout::Piece::Heading(level, text) => {
+            layout::Piece::Edge(top, text) => {
+                let start = blocks.len();
+                blocks.extend(super::text::parse(&text, ctx, source.clone())?);
+                edges.extend((start..blocks.len()).map(|i| (i, top)));
+            }
+            layout::Piece::Heading(level, text, edge) => {
+                if let Some(top) = edge {
+                    edges.push((blocks.len(), top));
+                }
                 ctx.text(&text)?;
                 blocks.push(ctx.block(
                     BlockContent::Heading {
@@ -150,7 +163,78 @@ fn page_blocks(
             }
         }
     }
-    Ok((blocks, callout))
+    Ok((blocks, callout, edges))
+}
+
+/// Text used to recognise the same running header or footer on every page:
+/// whitespace is collapsed, each run of digits stands for any page number and
+/// line order is ignored (fragments of one header row can be read in either
+/// order).
+fn furniture_key(block: &Block) -> Option<String> {
+    let (BlockContent::Paragraph { inlines } | BlockContent::Heading { inlines, .. }) =
+        &block.content
+    else {
+        return None;
+    };
+    let mut text = String::new();
+    for inline in inlines {
+        let crate::Inline::Text { text: part } = inline else {
+            return None;
+        };
+        text.push_str(part);
+    }
+    let mut lines: Vec<String> = text
+        .lines()
+        .map(|line| {
+            let mut key = String::new();
+            for word in line.split_whitespace() {
+                if !key.is_empty() {
+                    key.push(' ');
+                }
+                for c in word.chars() {
+                    if !c.is_ascii_digit() {
+                        key.push(c);
+                    } else if !key.ends_with('#') {
+                        key.push('#');
+                    }
+                }
+            }
+            key
+        })
+        .filter(|key| !key.is_empty())
+        .collect();
+    lines.sort_unstable();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// Mark page-edge blocks whose text repeats at the same edge on at least
+/// `FURNITURE_PAGES` pages as running headers or footers.
+fn mark_furniture(blocks: &mut [Block], edges: &std::collections::HashMap<String, bool>) {
+    const FURNITURE_PAGES: usize = 3;
+    if edges.is_empty() {
+        return;
+    }
+    let mut pages =
+        std::collections::HashMap::<(bool, String), std::collections::BTreeSet<u32>>::new();
+    let candidates: Vec<_> = blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| {
+            let top = *edges.get(&b.id)?;
+            let key = (top, furniture_key(b)?);
+            pages.entry(key.clone()).or_default().insert(b.source.page?);
+            Some((i, key))
+        })
+        .collect();
+    for (i, key) in candidates {
+        if pages[&key].len() >= FURNITURE_PAGES {
+            blocks[i].furniture = Some(if key.0 {
+                crate::Furniture::PageHeader
+            } else {
+                crate::Furniture::PageFooter
+            });
+        }
+    }
 }
 
 fn load(
@@ -215,6 +299,8 @@ pub fn parse(bytes: &[u8], ctx: &mut Context<'_>) -> Result<Vec<Block>, Error> {
     let mut blocks = Vec::new();
     let mut inspections = Vec::with_capacity(pages.len());
     let mut pending_callout = None;
+    // Page-edge block ids and whether each sits at the top of its page.
+    let mut edges = std::collections::HashMap::new();
     let (mut ocr_pages, mut ocr_bytes) = (0usize, 0usize);
     for (number, id) in pages {
         ctx.check()?;
@@ -225,19 +311,20 @@ pub fn parse(bytes: &[u8], ctx: &mut Context<'_>) -> Result<Vec<Block>, Error> {
         match positioned::extract(&document, id, source.clone(), ctx) {
             Ok(page) => {
                 let mut inspected = inspection::classify(&page, number, ctx)?;
-                let (mut native, mut callout) = match page_blocks(page, source.clone(), ctx) {
-                    Ok(blocks) => blocks,
-                    Err(error @ (Error::Limit(_) | Error::Cancelled)) => return Err(error),
-                    Err(error) => {
-                        ctx.diagnostic(
-                            "pdf_layout_error",
-                            &error.to_string(),
-                            source.clone(),
-                            true,
-                        );
-                        (Vec::new(), None)
-                    }
-                };
+                let (mut native, mut callout, mut page_edges) =
+                    match page_blocks(page, source.clone(), ctx) {
+                        Ok(blocks) => blocks,
+                        Err(error @ (Error::Limit(_) | Error::Cancelled)) => return Err(error),
+                        Err(error) => {
+                            ctx.diagnostic(
+                                "pdf_layout_error",
+                                &error.to_string(),
+                                source.clone(),
+                                true,
+                            );
+                            (Vec::new(), None, Vec::new())
+                        }
+                    };
                 if inspected.route == PdfRoute::Ocr
                     || (ctx.options.pdf_force_ocr && ctx.ocr.is_some())
                 {
@@ -302,6 +389,7 @@ pub fn parse(bytes: &[u8], ctx: &mut Context<'_>) -> Result<Vec<Block>, Error> {
                                         // Replace the whole page, never append duplicated native text.
                                         native = recognized;
                                         callout = None;
+                                        page_edges.clear();
                                         ctx.diagnostic("pdf_ocr_applied", "Text supplied by the configured OCR provider; accuracy and layout remain unverified.", source.clone(), true);
                                     }
                                 }
@@ -352,6 +440,11 @@ pub fn parse(bytes: &[u8], ctx: &mut Context<'_>) -> Result<Vec<Block>, Error> {
                 pending_callout = callout
                     .filter(|&i| i > 0 && i < native.len())
                     .map(|i| blocks.len() + i);
+                edges.extend(
+                    page_edges
+                        .into_iter()
+                        .map(|(i, top)| (native[i].id.clone(), top)),
+                );
                 blocks.extend(native);
                 inspections.push(inspected);
             }
@@ -368,6 +461,7 @@ pub fn parse(bytes: &[u8], ctx: &mut Context<'_>) -> Result<Vec<Block>, Error> {
         });
     }
     ctx.pdf_inspection = Some(inspection::report(inspections));
+    mark_furniture(&mut blocks, &edges);
     Ok(blocks)
 }
 
@@ -378,4 +472,29 @@ fn usable_ocr_text<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
         bad += usize::from(inspection::suspicious(c));
     }
     !(bad > 0 && (bad == total || (bad >= 3 && bad * 5 >= total)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn paragraph(text: &str) -> Block {
+        Block {
+            id: String::new(),
+            source: Source::default(),
+            furniture: None,
+            content: BlockContent::Paragraph {
+                inlines: vec![crate::Inline::text(text)],
+            },
+        }
+    }
+
+    #[test]
+    fn furniture_keys_ignore_page_numbers_spacing_and_fragment_order() {
+        let key = |text| furniture_key(&paragraph(text));
+        assert_eq!(key("FINAL SAP\n- 9 -"), key("- 13 -\nFINAL  SAP"));
+        assert_eq!(key("Document Page 5"), Some("Document Page #".into()));
+        assert_ne!(key("Section A"), key("Section B"));
+        assert_eq!(key(" \n "), None);
+    }
 }

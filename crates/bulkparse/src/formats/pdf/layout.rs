@@ -1236,10 +1236,109 @@ fn continues_column(lines: &[Line], order: &[usize], pos: usize) -> bool {
         && aligned(b, &lines[order[pos + 1]])
 }
 
+// Candidate page furniture: paragraphs whose lines all lie in the same outer
+// page band. Each such paragraph gets its own piece; repetition across pages
+// is checked later. Besides ordinary paragraph breaks, a font-size change next
+// to band text separates it, so a small footer cannot extend the body
+// paragraph above it. Returns the band (top = `true`) and paragraph start.
+fn page_edges(
+    lines: &[Line],
+    order: &[usize],
+    levels: &[u8],
+    [_, bottom, _, top]: [f64; 4],
+) -> Vec<Option<(bool, usize)>> {
+    // Running headers and footers sit in the page margins, within an inch of
+    // the edge (less on small pages). Body text normally starts further in.
+    let band = ((top - bottom) * 0.12).min(72.);
+    let candidates: Vec<_> = order
+        .iter()
+        .map(|&i| {
+            let l = &lines[i];
+            if l.table.is_some() || l.complete_field {
+                None
+            } else if l.y > top - band {
+                Some(true)
+            } else if l.y < bottom + band {
+                Some(false)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let separated = |pos: usize| {
+        let (a, b) = (order[pos - 1], order[pos]);
+        let (p, l) = (&lines[a], &lines[b]);
+        levels[a] > 0
+            || levels[b] > 0
+            || p.table.is_some()
+            || l.table.is_some()
+            || (l.y > p.y + p.em * 0.5 && !continues_column(lines, order, pos))
+            || p.y - l.y > 1.7 * p.em.max(l.em)
+            || ((candidates[pos - 1].is_some() || candidates[pos].is_some())
+                && (p.em - l.em).abs() > p.em.max(l.em) * 0.15)
+    };
+    let mut edges = vec![None; order.len()];
+    let mut start = 0;
+    while start < order.len() {
+        let mut end = start + 1;
+        while end < order.len() && !separated(end) {
+            end += 1;
+        }
+        if let Some(top) = candidates[start] {
+            if candidates[start..end].iter().all(|c| *c == Some(top)) {
+                edges[start..end].fill(Some((top, start)));
+            }
+        }
+        start = end;
+    }
+    edges
+}
+
+// Whether a line break falls inside a hyphenated word that must stay whole.
+// A soft hyphen (U+00AD) only marks a break and is removed by the caller. A
+// printed hyphen is kept and joins the lines only where it is evidently part
+// of a compound: the next line starts with a capital or digit ("ADAS-" +
+// "Cog"), or the part before the hyphen has digits or is all capitals ("12-"
+// + "week"). Typeset hyphenation ("compati-" + "bility") looks the same as a
+// lowercase compound ("pre-" + "specified"), so those line breaks stay as
+// printed; removing or keeping the hyphen there would invent text.
+fn line_end_hyphen(previous: &str, next: &str) -> bool {
+    let Some(first) = next.chars().next().filter(|c| c.is_alphanumeric()) else {
+        return false;
+    };
+    if let Some(word) = previous.strip_suffix('\u{ad}') {
+        return word.ends_with(char::is_alphabetic);
+    }
+    let Some(prefix) = previous.strip_suffix(['-', '\u{2010}']) else {
+        return false;
+    };
+    let word = prefix
+        .rsplit(|c: char| !c.is_alphanumeric())
+        .next()
+        .unwrap_or_default();
+    !word.is_empty()
+        && (first.is_uppercase()
+            || first.is_numeric()
+            || word.chars().any(char::is_numeric)
+            || (word.chars().count() >= 2 && word.chars().all(char::is_uppercase)))
+}
+
+fn strip_soft_hyphen(out: &mut String) {
+    if out.ends_with('\u{ad}') {
+        out.pop();
+    }
+}
+
 pub(super) enum Piece {
     CalloutStart,
     Text(String),
-    Heading(u8, String),
+    /// Text at the top (`true`) or bottom page edge that already stands apart
+    /// from the body. A document-level pass decides whether it repeats as a
+    /// running header or footer.
+    Edge(bool, String),
+    /// A heading, and the page edge it sits at when it is a furniture
+    /// candidate (running titles are sometimes styled like headings).
+    Heading(u8, String, Option<bool>),
     Table(usize),
 }
 
@@ -1384,6 +1483,10 @@ fn arrange_impl(
         }
         if lines.len() > first_line + 1 {
             let fragments = lines.split_off(first_line);
+            // Word headings often put a tab stop between the outline number
+            // and its title. When the row holds only those two fragments, a
+            // wider gap still separates a number from its own title.
+            let marker_and_title = fragments.len() == 2;
             let mut merged: Vec<Line> = Vec::new();
             for next in fragments {
                 if let Some(prev) = merged.last_mut() {
@@ -1412,7 +1515,11 @@ fn arrange_impl(
                                 .filter(|c| c.is_alphabetic())
                                 .all(|c| c.is_uppercase()))
                         && (prev.em - next.em).abs() < 0.5
-                        && next.x - prev.end <= next.em * 3.
+                        && (next.x - prev.end <= next.em * 3.
+                            || (marker_and_title
+                                && prev.text.ends_with(['.', ')'])
+                                && prev.bold == next.bold
+                                && next.x - prev.end <= next.em * 6.))
                     {
                         prev.text.push(' ');
                         prev.text.push_str(&next.text);
@@ -1555,20 +1662,31 @@ fn arrange_impl(
     let callout = page
         .and_then(|p| p.page_box)
         .and_then(|bbox| bottom_callout(&lines, &order, bbox));
+    let edges = match page.and_then(|p| p.page_box) {
+        Some(bbox) if infer_headings => page_edges(&lines, &order, &levels, bbox),
+        _ => vec![None; order.len()],
+    };
+    // The page-edge paragraph, if any, that the text in `out` belongs to.
+    let mut out_edge = None;
+    let flush = |out: &mut String, edge: Option<(bool, usize)>, pieces: &mut Vec<Piece>| {
+        if !out.is_empty() {
+            let text = std::mem::take(out);
+            pieces.push(match edge {
+                Some((top, _)) => Piece::Edge(top, text),
+                None => Piece::Text(text),
+            });
+        }
+    };
     for (pos, &i) in order.iter().enumerate() {
         let l = &lines[i];
         if callout == Some(pos) {
-            if !out.is_empty() {
-                pieces.push(Piece::Text(std::mem::take(&mut out)));
-            }
+            flush(&mut out, out_edge, &mut pieces);
             pieces.push(Piece::CalloutStart);
             previous = None;
             previous_heading = None;
         }
         if levels[i] > 0 {
-            if !out.is_empty() {
-                pieces.push(Piece::Text(std::mem::take(&mut out)));
-            }
+            flush(&mut out, out_edge, &mut pieces);
             let joins = previous_heading.is_some_and(|p| {
                 !p.complete_field
                     && !l.complete_field
@@ -1579,13 +1697,13 @@ fn arrange_impl(
                     && p.y - l.y > l.em * 0.5
                     && p.y - l.y < l.em * 1.65
             });
-            if joins {
-                if let Some(Piece::Heading(_, text)) = pieces.last_mut() {
+            let edge = edges[pos].map(|(top, _)| top);
+            match pieces.last_mut() {
+                Some(Piece::Heading(_, text, previous)) if joins && *previous == edge => {
                     text.push(' ');
                     text.push_str(&l.text);
                 }
-            } else {
-                pieces.push(Piece::Heading(levels[i], l.text.clone()));
+                _ => pieces.push(Piece::Heading(levels[i], l.text.clone(), edge)),
             }
             previous_heading = Some(l);
             previous = None;
@@ -1593,31 +1711,44 @@ fn arrange_impl(
         }
         previous_heading = None;
         if let Some(index) = l.table {
-            if !out.is_empty() {
-                pieces.push(Piece::Text(std::mem::take(&mut out)));
-            }
+            flush(&mut out, out_edge, &mut pieces);
             pieces.push(Piece::Table(index));
             previous = None;
             continue;
         }
+        if edges[pos] != out_edge {
+            // `page_edges` starts and ends edge paragraphs only at breaks.
+            flush(&mut out, out_edge, &mut pieces);
+            out_edge = edges[pos];
+            previous = None;
+        }
         if let Some(p) = previous {
+            let hyphen = !p.rtl && !l.rtl && line_end_hyphen(&p.text, &l.text);
             if l.y > p.y + p.em * 0.5 && infer_headings && continues_column(&lines, &order, pos) {
-                if !p
+                if hyphen {
+                    strip_soft_hyphen(&mut out);
+                } else if !p
                     .text
                     .strip_suffix(['-', '/'])
                     .is_some_and(|prefix| prefix.ends_with(char::is_alphanumeric))
                 {
                     out.push(' ');
                 }
+            } else if p.y - l.y > 1.7 * p.em.max(l.em) || l.y > p.y + p.em * 0.5 {
+                out.push_str("\n\n");
+            } else if hyphen {
+                // The next line completes the hyphenated word. Keep the word
+                // whole instead of leaving a line break inside it.
+                strip_soft_hyphen(&mut out);
             } else {
                 out.push('\n');
-                if p.y - l.y > 1.7 * p.em.max(l.em) || l.y > p.y + p.em * 0.5 {
-                    out.push('\n');
-                }
             }
         }
         out.push_str(&l.text);
         previous = Some(l);
+    }
+    if out_edge.is_some() {
+        flush(&mut out, out_edge, &mut pieces);
     }
     for orientation in 1..=4 {
         let mut group: Vec<_> = rotated
