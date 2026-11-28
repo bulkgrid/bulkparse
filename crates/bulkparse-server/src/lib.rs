@@ -1211,7 +1211,18 @@ async fn handle_parse(
     let output = params.output.unwrap_or(Output::Json);
     let handle = match app.pool.try_submit(&upload.path, options, remaining) {
         Ok(handle) => handle,
-        Err(SubmitError::QueueFull) => return Err((busy(), None)),
+        // The pool counts its own refusals (rejected_full, added to
+        // rejected_busy in /metrics); counting here too would double it.
+        Err(SubmitError::QueueFull) => {
+            return Err((
+                Failure::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "queue_full",
+                    "all workers are busy and the queue is full; retry later",
+                ),
+                None,
+            ))
+        }
         Err(SubmitError::Closed) => {
             return Err((
                 Failure::new(
