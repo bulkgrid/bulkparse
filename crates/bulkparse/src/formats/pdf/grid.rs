@@ -821,6 +821,7 @@ fn candidate(
         released[i] = glyphs[i].y <= bottom || glyphs[i].y >= top;
     }
     Ok(Some(Table {
+        header_rows: 0,
         left,
         right,
         top,
@@ -877,6 +878,7 @@ mod tests {
 
     fn table(top: f64, bottom: f64, nc: usize) -> Table {
         Table {
+            header_rows: 0,
             left: 40.,
             right: 400.,
             top,

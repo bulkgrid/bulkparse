@@ -263,6 +263,7 @@ pub(super) fn extract(
             values.push(row_values);
         }
         out.push(Table {
+            header_rows: 0,
             left: left[0],
             right: right[nc - 1],
             top: glyphs[rows[selected_start][0]].y + first.em,
