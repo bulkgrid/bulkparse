@@ -384,9 +384,9 @@ fn region(
     // the deeper label columns empty on its row, left-aligned under that
     // column's label in the row above, continues that label even when the
     // row's other cells hold the next row's values ("Systolic BP" /
-    // "(mmHg)" beside "End of treatment"). It must also read as wrapped text,
-    // starting in lower case or with an opening bracket: a new group label
-    // ("Safety" over a blank detail cell) has the same geometry.
+    // "(mmHg)" beside "End of treatment") when it reads as wrapped text,
+    // starting in lower case or with an opening bracket. Otherwise the row
+    // could equally be a new group, and the region is left as text.
     let values_in = |c: usize| {
         let parts = data
             .iter()
@@ -407,21 +407,28 @@ fn region(
         let deeper = |c: usize, parts: &[(usize, &Fragment)]| {
             parts.iter().any(|(d, _)| *d > c && *d < labels)
         };
-        let continues: Vec<bool> = placed
-            .iter()
-            .map(|&(c, f)| {
-                let Some(p) = previous else { return false };
+        // Outer labels under the label above, with blank deeper labels: a
+        // continuation if it reads as wrapped text, otherwise ambiguous.
+        let mut continues = Vec::with_capacity(placed.len());
+        for &(c, f) in &placed {
+            let under = previous.is_some_and(|p| {
                 let above: Vec<_> = rows[p].parts.iter().map(|q| (columns.of(q), q)).collect();
                 c + 1 < labels
-                    && continuation(&f.text)
                     && !deeper(c, &placed)
                     && deeper(c, &above)
                     && close(p, r, WRAP_GAP)
                     && above
                         .iter()
                         .any(|&(d, q)| d == c && !q.value && (f.left - q.left).abs() <= em * 0.5)
-            })
-            .collect();
+            });
+            if under && row.valued() && !continuation(&f.text) {
+                // A wrapped label ("Systolic Blood" / "Pressure") and a new
+                // group ("Safety" over a blank detail cell) look the same;
+                // publish neither reading as a table.
+                return Ok(None);
+            }
+            continues.push(under && continuation(&f.text));
+        }
         let wraps = !row.valued()
             && previous.is_some_and(|p| {
                 rows[p].valued()

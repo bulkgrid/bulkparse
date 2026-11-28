@@ -541,11 +541,13 @@ fn a_wrapped_label_beside_the_next_rows_values_stays_in_its_cell() {
     assert_eq!(t.rows.len(), 5);
 }
 
-// A new outer group whose detail cell is blank ("Safety") is a row of its
-// own, not a continuation of the label above it.
+// A row whose outer label sits under the label above, with blank deeper
+// labels and with values, is either a new group ("Safety") or a wrapped label
+// ("Systolic Blood" / "Pressure"); the layout cannot tell which. Neither
+// reading is published as a table: the region keeps its text output.
 #[test]
-fn a_group_label_with_a_blank_detail_cell_keeps_its_own_row() {
-    let (tables, text, _) = parse(
+fn an_ambiguous_outer_label_row_keeps_the_region_as_text() {
+    for art in [
         "
 Population        Summary           Placebo    Treatment
 Intent to treat   All visits        81 (81%)   78 (78%)
@@ -553,12 +555,48 @@ Safety                              98 (98%)   97 (97%)
                   Prior treatment   37 (37%)   35 (35%)
 Efficacy          All visits        77 (77%)   76 (76%)
 ",
+        "
+Measure          Visit      Placebo     Treatment
+Systolic Blood   Baseline   120 (10%)   121 (11%)
+Pressure                    124 (14%)   122 (12%)
+Temperature      Day 1      101 (1%)    102 (2%)
+Pulse            Day 1      81 (18%)    86 (16%)
+",
+        "
+Measure         Visit      Placebo     Treatment
+Urine Volume    Baseline   120 (10%)   121 (11%)
+24-hour Total              124 (14%)   122 (12%)
+Temperature     Day 1      101 (1%)    102 (2%)
+Pulse           Day 1      81 (18%)    86 (16%)
+",
+    ] {
+        assert_no_table(art);
+    }
+}
+
+// A continuation that reads as wrapped text (lower case or an opening
+// bracket) is joined to the label above.
+#[test]
+fn a_lowercase_continuation_joins_the_label_above() {
+    let (tables, text, _) = parse(
+        "
+Measure          Visit      Placebo     Treatment
+Systolic blood   Baseline   120 (10%)   121 (11%)
+pressure                    124 (14%)   122 (12%)
+Temperature      Day 1      101 (1%)    102 (2%)
+Pulse            Day 1      81 (18%)    86 (16%)
+",
     );
     assert_eq!(tables.len(), 1, "{text:?}");
     let t = &tables[0];
     assert_eq!(
-        t.find("Intent to treat"),
-        ["Intent to treat", "All visits", "81 (81%)", "78 (78%)"]
+        t.find("Systolic blood pressure"),
+        [
+            "Systolic blood pressure",
+            "Baseline",
+            "120 (10%)",
+            "121 (11%)"
+        ]
     );
-    assert_eq!(t.find("Safety"), ["Safety", "", "98 (98%)", "97 (97%)"]);
+    assert_eq!(t.row(t.header_rows + 1), ["", "", "124 (14%)", "122 (12%)"]);
 }
