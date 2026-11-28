@@ -352,9 +352,11 @@ where
     L: axum::serve::Listener,
     L::Addr: std::fmt::Debug,
 {
+    let closer = Arc::new(Closer::default());
     let listener = StallListener {
         inner: listener,
         limit: app.config.write_timeout,
+        closer: closer.clone(),
     };
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let server = axum::serve(listener, router(app.clone())).with_graceful_shutdown(async move {
@@ -376,8 +378,16 @@ where
     let result = match tokio::time::timeout(app.config.drain_timeout, &mut server).await {
         Ok(result) => result.map_err(std::io::Error::other).and_then(|r| r),
         Err(_) => {
+            // Close the remaining connections so their tasks end and drop
+            // their responses and slots, then let axum's drain finish.
             log(&serde_json::json!({"event": "drain_timeout", "level": "warn"}));
-            server.abort();
+            closer.close();
+            if tokio::time::timeout(Duration::from_secs(5), &mut server)
+                .await
+                .is_err()
+            {
+                server.abort();
+            }
             Ok(())
         }
     };
@@ -390,6 +400,7 @@ where
 struct StallListener<L> {
     inner: L,
     limit: Duration,
+    closer: Arc<Closer>,
 }
 
 impl<L: axum::serve::Listener> axum::serve::Listener for StallListener<L> {
@@ -398,7 +409,7 @@ impl<L: axum::serve::Listener> axum::serve::Listener for StallListener<L> {
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         let (io, addr) = axum::serve::Listener::accept(&mut self.inner).await;
-        (StallTimeout::new(io, self.limit), addr)
+        (StallTimeout::new(io, self.limit, self.closer.clone()), addr)
     }
 
     fn local_addr(&self) -> std::io::Result<Self::Addr> {
@@ -412,14 +423,54 @@ struct StallTimeout<T> {
     inner: T,
     limit: Duration,
     stalled: Option<Pin<Box<tokio::time::Sleep>>>,
+    /// Completes when the server closes all connections (drain cutoff).
+    closing: Pin<Box<dyn Future<Output = ()> + Send>>,
+}
+
+/// Closes every accepted connection at once: their next read or write
+/// fails, so hyper drops them (and the responses they hold).
+#[derive(Default)]
+struct Closer {
+    closed: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl Closer {
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    async fn closed(self: Arc<Self>) {
+        loop {
+            // Created before the check, so a close in between still wakes it.
+            let notified = self.notify.notified();
+            if self.closed.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
+    }
 }
 
 impl<T> StallTimeout<T> {
-    fn new(inner: T, limit: Duration) -> Self {
+    fn new(inner: T, limit: Duration, closer: Arc<Closer>) -> Self {
         Self {
             inner,
             limit,
             stalled: None,
+            closing: Box::pin(closer.closed()),
+        }
+    }
+
+    /// Fails once the server has closed all connections.
+    fn check_open(&mut self, cx: &mut Context<'_>) -> std::io::Result<()> {
+        match self.closing.as_mut().poll(cx) {
+            Poll::Ready(()) => Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "server closed the connection at shutdown",
+            )),
+            Poll::Pending => Ok(()),
         }
     }
 
@@ -459,6 +510,7 @@ impl<T: AsyncRead + Unpin> AsyncRead for StallTimeout<T> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
+        self.check_open(cx)?;
         Pin::new(&mut self.inner).poll_read(cx, buf)
     }
 }
@@ -469,6 +521,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for StallTimeout<T> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
+        self.check_open(cx)?;
         let poll = Pin::new(&mut self.inner).poll_write(cx, buf);
         self.progress(poll, cx)
     }
@@ -478,6 +531,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for StallTimeout<T> {
         cx: &mut Context<'_>,
         bufs: &[std::io::IoSlice<'_>],
     ) -> Poll<std::io::Result<usize>> {
+        self.check_open(cx)?;
         let poll = if self.inner.is_write_vectored() {
             Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
         } else {
@@ -499,6 +553,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for StallTimeout<T> {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        self.check_open(cx)?;
         let poll = Pin::new(&mut self.inner).poll_flush(cx);
         self.progress(poll, cx)
     }
@@ -1616,7 +1671,7 @@ mod tests {
         use tokio::io::AsyncWriteExt;
         // The far end never reads, so the 64-byte pipe fills and stalls.
         let (near, _far) = tokio::io::duplex(64);
-        let mut io = super::StallTimeout::new(near, Duration::from_millis(100));
+        let mut io = super::StallTimeout::new(near, Duration::from_millis(100), Default::default());
         let started = std::time::Instant::now();
         let error = io.write_all(&[0u8; 4096]).await.unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
@@ -1632,7 +1687,7 @@ mod tests {
             far.read_to_end(&mut all).await.unwrap();
             all.len()
         });
-        let mut io = super::StallTimeout::new(near, Duration::from_millis(100));
+        let mut io = super::StallTimeout::new(near, Duration::from_millis(100), Default::default());
         io.write_all(&[1u8; 64 * 1024]).await.unwrap();
         io.shutdown().await.unwrap();
         drop(io);

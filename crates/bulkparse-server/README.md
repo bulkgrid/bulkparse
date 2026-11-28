@@ -113,7 +113,7 @@ One JSON object per line on stdout. Each request logs `ts`, `level`, `event: "pa
 ## Kubernetes notes
 
 - Probes: liveness `GET /health`, readiness `GET /ready`.
-- On `SIGTERM` the server fails readiness, stops accepting connections and lets in-flight requests finish for at most `BULKPARSE_DRAIN_SECS`, then stops the workers and exits, closing any connection still open. Set `terminationGracePeriodSeconds` above `BULKPARSE_DRAIN_SECS`.
+- On `SIGTERM` the server fails readiness, stops accepting connections and lets in-flight requests finish for at most `BULKPARSE_DRAIN_SECS`. It then closes the connections still open, stops the workers and exits, which takes up to about 10 more seconds. Set `terminationGracePeriodSeconds` to at least `BULKPARSE_DRAIN_SECS` + 15.
 - The image runs as UID 65532 with no shell. With `readOnlyRootFilesystem: true`, mount an `emptyDir` at `/tmp`, sized to (workers + queue) × max upload + workers × max response (uploads and the workers' staged replies share it).
 - Workers default to the CPU limit, so a `2` CPU limit gives 2 parallel parses.
 

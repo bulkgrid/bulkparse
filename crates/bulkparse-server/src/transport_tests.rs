@@ -175,12 +175,23 @@ async fn graceful_shutdown_stops_after_its_drain_budget() {
     c.drain_timeout = Duration::from_millis(500);
     let (_app, mut client, stop, server) = serve_one(c, true).await;
     read_prefix(&mut client).await;
+    // Read slowly while the server drains; once it has returned, read what
+    // the pipe still buffers at full speed until the stream ends.
+    let returned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fast = returned.clone();
     let reader = tokio::spawn(async move {
-        let mut byte = [0u8; 16];
+        let mut total = 12;
+        let mut buf = vec![0u8; 65536];
         loop {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            if client.read(&mut byte).await.map_or(true, |n| n == 0) {
-                return;
+            let size = if fast.load(Ordering::Acquire) {
+                buf.len()
+            } else {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                16
+            };
+            match client.read(&mut buf[..size]).await {
+                Ok(0) | Err(_) => return (Instant::now(), total),
+                Ok(n) => total += n,
             }
         }
     });
@@ -190,10 +201,22 @@ async fn graceful_shutdown_stops_after_its_drain_budget() {
         .await
         .expect("server still draining after its budget");
     result.unwrap().unwrap();
+    let done = Instant::now();
+    returned.store(true, Ordering::Release);
     assert!(
-        started.elapsed() < Duration::from_secs(2),
+        done - started < Duration::from_secs(2),
         "{:?}",
-        started.elapsed()
+        done - started
     );
-    reader.abort();
+    // The cut-off connection is closed, not left serving the slow reader:
+    // the stream ends promptly, well short of the full response.
+    let (closed, total) = tokio::time::timeout(Duration::from_secs(2), reader)
+        .await
+        .expect("connection still open after the drain budget")
+        .unwrap();
+    assert!(closed - done < Duration::from_secs(1));
+    assert!(
+        total < 300_000,
+        "{total} bytes: the response was not cut off"
+    );
 }
