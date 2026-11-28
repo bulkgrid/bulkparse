@@ -371,6 +371,22 @@ fn region(
 
     // Body cells. A row without values directly under a row's label, and not
     // outdented from it, is that label wrapping onto a second line.
+    //
+    // Label columns before the first value column can nest (Measure, then
+    // Position, then Treatment). A fragment in an outer label column with
+    // the deeper label columns empty on its row, left-aligned under that
+    // column's label in the row above, continues that label even when the
+    // row's other cells hold the next row's values ("Systolic BP" /
+    // "(mmHg)" beside "End of treatment").
+    let values_in = |c: usize| {
+        let parts = data
+            .iter()
+            .flat_map(|r| r.parts.iter())
+            .filter(|p| columns.of(p) == c);
+        let (n, v) = parts.fold((0, 0), |(n, v), p| (n + 1, v + usize::from(p.value)));
+        n > 0 && v * 10 >= n * 6
+    };
+    let labels = (1..ncols).find(|&c| values_in(c)).unwrap_or(ncols);
     let mut grid: Vec<Vec<Vec<usize>>> = Vec::new();
     let mut kinds: Vec<&Row> = Vec::new();
     let mut collisions = 0;
@@ -379,6 +395,23 @@ fn region(
         ctx.node()?;
         let row = &rows[r];
         let placed: Vec<_> = row.parts.iter().map(|p| (columns.of(p), p)).collect();
+        let deeper = |c: usize, parts: &[(usize, &Fragment)]| {
+            parts.iter().any(|(d, _)| *d > c && *d < labels)
+        };
+        let continues: Vec<bool> = placed
+            .iter()
+            .map(|&(c, f)| {
+                let Some(p) = previous else { return false };
+                let above: Vec<_> = rows[p].parts.iter().map(|q| (columns.of(q), q)).collect();
+                c + 1 < labels
+                    && !deeper(c, &placed)
+                    && deeper(c, &above)
+                    && close(p, r, WRAP_GAP)
+                    && above
+                        .iter()
+                        .any(|&(d, q)| d == c && !q.value && (f.left - q.left).abs() <= em * 0.5)
+            })
+            .collect();
         let wraps = !row.valued()
             && previous.is_some_and(|p| {
                 rows[p].valued()
@@ -395,14 +428,18 @@ fn region(
             grid.push(vec![Vec::new(); ncols]);
             kinds.push(row);
         }
-        let cells = grid.last_mut().unwrap();
+        let last = grid.len() - 1;
         let mut seen = vec![false; ncols];
-        for (c, f) in placed {
+        for ((c, f), continued) in placed.into_iter().zip(continues) {
+            if continued && !wraps && last > 0 {
+                grid[last - 1][c].extend(&f.ids);
+                continue;
+            }
             if seen[c] && row.data() {
                 collisions += 1;
             }
             seen[c] = true;
-            cells[c].extend(&f.ids);
+            grid[last][c].extend(&f.ids);
         }
         previous = Some(r);
     }

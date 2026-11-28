@@ -515,3 +515,28 @@ fn a_stacked_heading_line_continues_its_column_heading() {
         ]
     );
 }
+
+#[test]
+fn a_wrapped_label_beside_the_next_rows_values_stays_in_its_cell() {
+    let (tables, text, _) = parse(VITALS);
+    assert_eq!(tables.len(), 1, "{text:?}");
+    let t = &tables[0];
+    assert_eq!(
+        t.row(1),
+        [
+            "Systolic BP (mmHg)",
+            "AFTER LYING DOWN",
+            "Placebo",
+            "xxx",
+            "Week 24",
+            "xxx",
+            "xx.x",
+            "xx.xx"
+        ]
+    );
+    assert_eq!(
+        t.row(2),
+        ["", "", "", "", "End of treatment", "xxx", "xx.x", "xx.xx"]
+    );
+    assert_eq!(t.rows.len(), 5);
+}
