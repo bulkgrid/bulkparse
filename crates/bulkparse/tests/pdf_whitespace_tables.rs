@@ -479,3 +479,39 @@ ITT       intent to treat                   SD        standard deviation
 ",
     );
 }
+
+// CDISC pilot SAP Template 22: a heading's second line ("Time" under
+// "Planned Relative") continues that column's heading, and a wrapped unit
+// ("(mmHg)") on the same baseline as the next row's values continues the
+// measure label above it rather than labelling that row.
+const VITALS: &str = "
+Measure        Position            Treatment   N     Planned Relative   n     Mean   SD
+                                                     Time
+
+Systolic BP    AFTER LYING DOWN    Placebo     xxx   Week 24            xxx   xx.x   xx.xx
+(mmHg)                                               End of treatment   xxx   xx.x   xx.xx
+
+                                   Xan. Low    xxx   Week 24            xxx   xx.x   xx.xx
+                                                     End of treatment   xxx   xx.x   xx.xx
+";
+
+#[test]
+fn a_stacked_heading_line_continues_its_column_heading() {
+    let (tables, text, _) = parse(VITALS);
+    assert_eq!(tables.len(), 1, "{text:?}");
+    let t = &tables[0];
+    assert_eq!(t.header_rows, 1, "{:?}", t.rows);
+    assert_eq!(
+        t.row(0),
+        [
+            "Measure",
+            "Position",
+            "Treatment",
+            "N",
+            "Planned Relative Time",
+            "n",
+            "Mean",
+            "SD"
+        ]
+    );
+}

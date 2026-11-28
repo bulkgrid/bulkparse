@@ -148,12 +148,13 @@ impl Columns {
     /// A heading over a group of columns is centred on the group but can be
     /// narrower than it ("Placebo" over "n (%)" and "Events"). Widen a
     /// heading's range by a free neighbouring column (never the label column)
-    /// while that centres it better by more than half an em. A heading over
+    /// while that centres it better by more than half an em. A heading stacked
+    /// under another heading never widens: it continues that heading. A heading over
     /// the middle half of one column's values stays with it, and headings over one
     /// column each claim their neighbours, so those never widen.
-    fn centre(&self, parts: &[Fragment], ranges: &mut [(usize, usize)], em: f64) {
+    fn centre(&self, parts: &[Fragment], stacked: &[bool], ranges: &mut [(usize, usize)], em: f64) {
         let centre = |(a, b): (usize, usize)| (self.spans[a].0 + self.spans[b].1) / 2.;
-        for k in 0..parts.len() {
+        for k in (0..parts.len()).filter(|&k| !stacked[k]) {
             let middle = (parts[k].left + parts[k].right) / 2.;
             loop {
                 let (a, b) = ranges[k];
@@ -193,7 +194,7 @@ impl Columns {
         // A heading wider than the one column it is centred on, beside
         // headings spanning several columns, spans as many as they do
         // ("Safety Population [1]" beside "Completers at Week 24").
-        for k in 0..parts.len() {
+        for k in (0..parts.len()).filter(|&k| !stacked[k]) {
             let (a, b) = ranges[k];
             let width = ranges
                 .iter()
@@ -551,7 +552,22 @@ fn headings(
         if ranges.windows(2).any(|w| w[1].0 <= w[0].1) {
             break;
         }
-        columns.centre(&row.parts, &mut ranges, em);
+        // A heading directly under a heading on the line above continues it
+        // ("Time" under "Planned Relative"); only a top line can span.
+        let stacked: Vec<bool> = row
+            .parts
+            .iter()
+            .map(|p| {
+                r > 0
+                    && !taken[r - 1]
+                    && rows[r - 1].y - row.y <= em * HEADER_GAP
+                    && rows[r - 1]
+                        .parts
+                        .iter()
+                        .any(|q| q.left < p.right && p.left < q.right)
+            })
+            .collect();
+        columns.centre(&row.parts, &stacked, &mut ranges, em);
         let spanning = ranges.iter().any(|(a, b)| b > a);
         // A line over the label column only is a title or caption, not a
         // heading stacked on the others; so is a single centred heading over
