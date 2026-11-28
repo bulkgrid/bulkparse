@@ -944,9 +944,13 @@ fn decode_extended(value: &str) -> Option<String> {
     let mut bytes = Vec::with_capacity(raw.len());
     let mut i = 0;
     while i < raw.len() {
-        if raw[i] == b'%' && i + 2 < raw.len() {
-            let hex = std::str::from_utf8(&raw[i + 1..i + 3]).ok()?;
-            bytes.push(u8::from_str_radix(hex, 16).ok()?);
+        if raw[i] == b'%' {
+            // Exactly two hex digits; anything else makes the value unusable.
+            let hex = raw.get(i + 1..i + 3)?;
+            if !hex.iter().all(u8::is_ascii_hexdigit) {
+                return None;
+            }
+            bytes.push(u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?);
             i += 3;
         } else {
             bytes.push(raw[i]);
@@ -1679,19 +1683,24 @@ mod tests {
             name("attachment; filename*=iso-8859-1''caf%E9.csv").as_deref(),
             Some("café.csv")
         );
-        // A truncated escape stays literal; an unknown charset falls back to
-        // `filename`.
-        assert_eq!(
-            name("attachment; filename*=UTF-8''bad%E").as_deref(),
-            Some("bad%E")
-        );
+        // A malformed escape or unknown charset makes the extended name
+        // unusable; `filename` applies if present.
+        assert_eq!(name("attachment; filename*=UTF-8''bad%E").as_deref(), None);
         assert_eq!(
             name("attachment; filename*=koi8-r''x.csv; filename=y.csv").as_deref(),
             Some("y.csv")
         );
         assert_eq!(name("inline").as_deref(), None);
         // An unusable extended name falls back to a valid plain one.
-        for broken in ["UTF-8''r%GGsum.csv", "broken", "UTF-8''", "UTF-8''%2F%2F"] {
+        for broken in [
+            "UTF-8''r%GGsum.csv",
+            "broken",
+            "UTF-8''",
+            "UTF-8''%2F%2F",
+            "UTF-8''report%E",
+            "UTF-8''report%",
+            "UTF-8''r%+Asum.csv",
+        ] {
             let header = format!("attachment; filename=\"fallback.csv\"; filename*={broken}");
             assert_eq!(name(&header).as_deref(), Some("fallback.csv"), "{header}");
         }

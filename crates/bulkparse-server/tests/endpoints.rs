@@ -720,6 +720,7 @@ async fn raw_upload_filenames_follow_content_disposition_syntax() {
         "attachment; filename*=UTF-8''r%C3%A9sum%C3%A9.csv",
         "attachment; filename=\"fallback.csv\"; filename*=UTF-8''r%GGsum.csv",
         "attachment; filename=\"fallback.csv\"; filename*=broken",
+        "attachment; filename=\"fallback.csv\"; filename*=UTF-8''report%E",
     ] {
         let reply = send(
             &app,
