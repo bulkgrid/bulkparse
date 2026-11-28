@@ -575,3 +575,40 @@ async fn multipart_fields_are_bounded_while_reading() {
     assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(reply.json()["code"], "too_large");
 }
+
+fn has_heading(reply: &Reply) -> bool {
+    reply.json()["document"]["blocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|b| b["type"] == "heading")
+}
+
+// The file part's own name wins over a `filename` field, whatever it is
+// called; a `filename` field names an unnamed part, before or after it.
+#[tokio::test]
+async fn multipart_filename_precedence_is_by_provenance() {
+    let (_, app) = start(config());
+    let (content_type, body) =
+        multipart("document.md", b"# Title", &[("filename", "override.txt")]);
+    let reply = send(&app, streamed_multipart(content_type, body)).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert!(has_heading(&reply), "{:?}", reply.json());
+
+    let boundary = "bulkparse-test-boundary-7d1f";
+    let unnamed = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\n# Title\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"filename\"\r\n\r\nnotes.md\r\n\
+         --{boundary}--\r\n"
+    );
+    let reply = send(
+        &app,
+        streamed_multipart(
+            format!("multipart/form-data; boundary={boundary}"),
+            unnamed.into_bytes(),
+        ),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert!(has_heading(&reply), "{:?}", reply.json());
+}

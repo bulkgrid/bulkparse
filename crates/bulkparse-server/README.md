@@ -54,7 +54,7 @@ Parameters can be query parameters or multipart text fields. Unknown parameters 
 | Parameter | Default | Meaning |
 | --- | --- | --- |
 | `output` | `json` | `json` (ParseResult) or `markdown` (`text/markdown` body). |
-| `filename` | from upload | Name used for format detection with raw bodies. |
+| `filename` | from upload | Name used for format detection with raw bodies, or for a multipart `file` part that has no filename of its own (the part's own filename always wins). |
 | `input_format` | detected | Force an input format, e.g. `pdf`, `docx`. |
 | `images` | `true` | Include embedded images (base64) in `document.assets`, as the CLI does by default. `false` keeps responses small. |
 | `strict` | `false` | Fail (`422 incomplete`) instead of returning a partial result, judged for the requested `output`: JSON fails on parser-reported loss, Markdown also on loss from flattening (such as merged cells), as `bulkparse parse --strict --to <output>` does. |

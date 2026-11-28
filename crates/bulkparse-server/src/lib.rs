@@ -920,6 +920,7 @@ async fn receive(app: &App, request: Request, params: &mut Params) -> Result<Upl
             .await
             .map_err(|e| bad(format!("invalid multipart body: {e}")))?;
         let mut upload = None;
+        let mut part_named = false;
         while let Some(mut field) = multipart
             .next_field()
             .await
@@ -930,11 +931,10 @@ async fn receive(app: &App, request: Request, params: &mut Params) -> Result<Upl
                 if upload.is_some() {
                     return Err(bad("only one file field is allowed"));
                 }
-                let filename = field
-                    .file_name()
-                    .and_then(safe_filename)
-                    .or_else(|| params.filename.as_deref().and_then(safe_filename))
-                    .unwrap_or_else(|| filename_for_type(field.content_type()).to_owned());
+                let named = field.file_name().and_then(safe_filename);
+                part_named = named.is_some();
+                let filename =
+                    named.unwrap_or_else(|| filename_for_type(field.content_type()).to_owned());
                 let (mut current, mut file) = create_upload(&app.config.temp_dir, filename).await?;
                 while let Some(chunk) =
                     field.chunk().await.map_err(|e| multipart_error(e, limit))?
@@ -964,9 +964,10 @@ async fn receive(app: &App, request: Request, params: &mut Params) -> Result<Upl
             }
         }
         let mut upload = upload.ok_or_else(|| bad("multipart body has no `file` field"))?;
-        // A form `filename` names an unnamed file part.
+        // A form `filename` names an unnamed file part, wherever it appears;
+        // a part's own name always wins.
         if let Some(name) = params.filename.as_deref().and_then(safe_filename) {
-            if upload.filename.starts_with("document") {
+            if !part_named {
                 let renamed = upload.dir.path().join(&name);
                 tokio::fs::rename(&upload.path, &renamed)
                     .await
