@@ -787,7 +787,10 @@ fn too_large(limit: usize) -> Failure {
     )
 }
 
-async fn create_upload(app: &App, filename: String) -> Result<(Upload, tokio::fs::File), Failure> {
+async fn create_upload(
+    temp_dir: &std::path::Path,
+    filename: String,
+) -> Result<(Upload, tokio::fs::File), Failure> {
     let internal = |e: std::io::Error| {
         Failure::new(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -795,12 +798,21 @@ async fn create_upload(app: &App, filename: String) -> Result<(Upload, tokio::fs
             format!("temporary storage: {e}"),
         )
     };
-    let dir = tempfile::Builder::new()
-        .prefix("bulkparse-req-")
-        .tempdir_in(&app.config.temp_dir)
-        .map_err(internal)?;
+    // Uploaded documents are readable by the server user only, whatever the
+    // umask or the spool root's permissions.
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("bulkparse-req-");
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+        options.mode(0o600);
+    }
+    let dir = builder.tempdir_in(temp_dir).map_err(internal)?;
     let path = dir.path().join(&filename);
-    let file = tokio::fs::File::create(&path).await.map_err(internal)?;
+    let file = options.open(&path).await.map_err(internal)?;
     Ok((
         Upload {
             dir,
@@ -881,7 +893,7 @@ async fn receive(app: &App, request: Request, params: &mut Params) -> Result<Upl
                     .and_then(safe_filename)
                     .or_else(|| params.filename.as_deref().and_then(safe_filename))
                     .unwrap_or_else(|| filename_for_type(field.content_type()).to_owned());
-                let (mut current, mut file) = create_upload(app, filename).await?;
+                let (mut current, mut file) = create_upload(&app.config.temp_dir, filename).await?;
                 while let Some(chunk) = field.chunk().await.map_err(|e| body_error(e, limit))? {
                     write_chunk(&mut file, &mut current, &chunk, limit).await?;
                 }
@@ -922,7 +934,7 @@ async fn receive(app: &App, request: Request, params: &mut Params) -> Result<Upl
                 .and_then(safe_filename)
         })
         .unwrap_or_else(|| filename_for_type(content_type.as_deref()).to_owned());
-    let (mut upload, mut file) = create_upload(app, filename).await?;
+    let (mut upload, mut file) = create_upload(&app.config.temp_dir, filename).await?;
     let mut body: Body = request.into_body();
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|e| body_error(e, limit))?;
@@ -1292,6 +1304,20 @@ fn timestamp() -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spooled_uploads_are_private_to_the_server_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let (upload, _file) = super::create_upload(root.path(), "doc.pdf".into())
+            .await
+            .ok()
+            .unwrap();
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(upload.dir.path()), 0o700);
+        assert_eq!(mode(&upload.path), 0o600);
+    }
+
     #[tokio::test]
     async fn a_write_without_progress_times_out() {
         use tokio::io::AsyncWriteExt;
