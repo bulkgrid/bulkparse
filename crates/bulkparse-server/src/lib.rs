@@ -54,6 +54,9 @@ pub struct Config {
     /// A connection whose response write makes no progress for this long is
     /// closed, releasing the response and its admission slot.
     pub write_timeout: Duration,
+    /// After a shutdown signal, how long in-flight requests may finish before
+    /// the workers are stopped and the server returns, closing what remains.
+    pub drain_timeout: Duration,
     pub temp_dir: PathBuf,
     /// Run one tiny conversion at startup before reporting ready.
     pub warm_up: bool,
@@ -82,6 +85,8 @@ impl Config {
     /// | `BULKPARSE_MAX_RESPONSE_BYTES` | `268435456` (256 MiB) |
     /// | `BULKPARSE_MAX_JOBS_PER_WORKER` | `500` (then recycle) |
     /// | `BULKPARSE_RETRY_AFTER_SECS` | `5` |
+    /// | `BULKPARSE_WRITE_TIMEOUT_SECS` | `30` |
+    /// | `BULKPARSE_DRAIN_SECS` | deadline + 10 |
     /// | `BULKPARSE_TMPDIR` | system temp dir |
     /// | `BULKPARSE_WORKER_PATH` | this executable, `worker` subcommand |
     pub fn from_env() -> Result<Self, String> {
@@ -93,7 +98,7 @@ impl Config {
                 vec!["worker".into()],
             ),
         };
-        let config = Self {
+        let mut config = Self {
             host: env_or("BULKPARSE_HOST", "0.0.0.0".to_string())?,
             port: env_or("BULKPARSE_PORT", 5003)?,
             worker,
@@ -106,11 +111,18 @@ impl Config {
             max_jobs_per_worker: env_or("BULKPARSE_MAX_JOBS_PER_WORKER", 500)?,
             retry_after_secs: env_or("BULKPARSE_RETRY_AFTER_SECS", 5)?,
             write_timeout: Duration::from_secs(env_or("BULKPARSE_WRITE_TIMEOUT_SECS", 30)?),
+            drain_timeout: Duration::ZERO,
             temp_dir: std::env::var_os("BULKPARSE_TMPDIR")
                 .filter(|v| !v.is_empty())
                 .map_or_else(std::env::temp_dir, PathBuf::from),
             warm_up: true,
         };
+        // By default a request admitted just before the signal can finish:
+        // its deadline plus time to send the response.
+        config.drain_timeout = Duration::from_secs(env_or(
+            "BULKPARSE_DRAIN_SECS",
+            config.deadline.as_secs() + 10,
+        )?);
         config.validate()?;
         Ok(config)
     }
@@ -130,6 +142,9 @@ impl Config {
         }
         if !(1024..=1024 * 1024 * 1024).contains(&self.max_response_bytes) {
             return Err("BULKPARSE_MAX_RESPONSE_BYTES must be 1 KiB-1 GiB".into());
+        }
+        if self.drain_timeout.is_zero() {
+            return Err("BULKPARSE_DRAIN_SECS must be positive".into());
         }
         if self.write_timeout.is_zero() {
             return Err("BULKPARSE_WRITE_TIMEOUT_SECS must be positive".into());
@@ -312,6 +327,7 @@ pub async fn serve(config: Config) -> std::io::Result<()> {
     log(&serde_json::json!({
         "event": "listening", "address": listener.local_addr()?.to_string(),
         "write_timeout_secs": c.write_timeout.as_secs(),
+        "drain_timeout_secs": c.drain_timeout.as_secs(),
         "build": build_id(), "workers": c.workers, "queue": c.queue,
         "deadline_secs": c.deadline.as_secs(), "max_upload_bytes": c.max_upload_bytes,
         "max_response_bytes": c.max_response_bytes,
@@ -338,17 +354,33 @@ where
         inner: listener,
         limit: app.config.write_timeout,
     };
-    let stopping = app.clone();
-    axum::serve(listener, router(app.clone()))
-        .with_graceful_shutdown(async move {
-            shutdown.await;
-            // Fail readiness first so the load balancer stops routing here.
-            stopping.ready.store(false, Ordering::Release);
-            log(&serde_json::json!({"event": "shutting_down"}));
-        })
-        .await?;
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = axum::serve(listener, router(app.clone())).with_graceful_shutdown(async move {
+        let _ = stopped.await;
+    });
+    let mut server = tokio::spawn(async move { server.await });
+    tokio::select! {
+        result = &mut server => {
+            app.shutdown();
+            return result.map_err(std::io::Error::other)?;
+        }
+        () = shutdown => {}
+    }
+    // Fail readiness first so the load balancer stops routing here, then
+    // give in-flight requests at most the drain budget.
+    app.ready.store(false, Ordering::Release);
+    log(&serde_json::json!({"event": "shutting_down"}));
+    let _ = stop.send(());
+    let result = match tokio::time::timeout(app.config.drain_timeout, &mut server).await {
+        Ok(result) => result.map_err(std::io::Error::other).and_then(|r| r),
+        Err(_) => {
+            log(&serde_json::json!({"event": "drain_timeout", "level": "warn"}));
+            server.abort();
+            Ok(())
+        }
+    };
     app.shutdown();
-    Ok(())
+    result
 }
 
 /// Accepts connections whose writes time out when the peer stops reading,

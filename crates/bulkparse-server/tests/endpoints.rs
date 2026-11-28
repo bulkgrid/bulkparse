@@ -25,6 +25,7 @@ fn config() -> Config {
         max_jobs_per_worker: 100,
         retry_after_secs: 7,
         write_timeout: Duration::from_secs(30),
+        drain_timeout: Duration::from_secs(30),
         temp_dir: std::env::temp_dir(),
         warm_up: false,
     }
@@ -852,4 +853,37 @@ async fn the_slot_is_held_while_the_transport_still_holds_the_response() {
         assert!(Instant::now() < end, "slot not released after delivery");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+// Graceful shutdown has its own budget: a reader that keeps making slow
+// progress cannot hold the server open past it.
+#[tokio::test]
+async fn graceful_shutdown_stops_after_its_drain_budget() {
+    use tokio::io::AsyncReadExt;
+    let mut c = config();
+    c.write_timeout = Duration::from_millis(400);
+    c.drain_timeout = Duration::from_millis(500);
+    let (_state, mut client, stop, server) = serve_one(c).await;
+    let mut prefix = [0u8; 12];
+    client.read_exact(&mut prefix).await.unwrap();
+    let reader = tokio::spawn(async move {
+        let mut byte = [0u8; 16];
+        loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if client.read(&mut byte).await.map_or(true, |n| n == 0) {
+                return;
+            }
+        }
+    });
+    let started = Instant::now();
+    stop.send(()).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server still draining after its budget");
+    result.unwrap().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    reader.abort();
 }

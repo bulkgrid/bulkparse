@@ -44,7 +44,11 @@ fn main() {
         .enable_all()
         .build()
         .expect("tokio runtime");
-    if let Err(error) = runtime.block_on(serve(config)) {
+    let result = runtime.block_on(serve(config));
+    // Connections still open after the drain budget are dropped with the
+    // runtime; do not wait on them.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(5));
+    if let Err(error) = result {
         log(&serde_json::json!({"event": "fatal", "level": "error", "error": error.to_string()}));
         std::process::exit(1);
     }

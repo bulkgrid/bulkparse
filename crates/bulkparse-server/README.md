@@ -100,6 +100,7 @@ Errors return `{"code": "...", "message": "...", "server": {...}}`:
 | `BULKPARSE_MAX_JOBS_PER_WORKER` | `500` | Recycle a worker process after this many jobs |
 | `BULKPARSE_RETRY_AFTER_SECS` | `5` | `Retry-After` on `503` |
 | `BULKPARSE_WRITE_TIMEOUT_SECS` | `30` | Close a connection whose response write makes no progress for this long |
+| `BULKPARSE_DRAIN_SECS` | deadline + 10 | After SIGTERM, how long in-flight requests may finish before the workers stop and the server exits |
 | `BULKPARSE_TMPDIR` | system temp (`/tmp` in the image) | Upload spool. Needs about (workers + queue) × max upload of free space. Workers stage replies over 64 KiB in their own temporary directory (`TMPDIR`), up to workers × max response; on a shared volume plan for both |
 | `BULKPARSE_WORKER_PATH` | this binary | Use a separately built `bulkparse-worker` instead |
 
@@ -112,7 +113,7 @@ One JSON object per line on stdout. Each request logs `ts`, `level`, `event: "pa
 ## Kubernetes notes
 
 - Probes: liveness `GET /health`, readiness `GET /ready`.
-- On `SIGTERM` the server fails readiness, stops accepting connections, finishes in-flight requests and stops the workers. Set `terminationGracePeriodSeconds` above `BULKPARSE_DEADLINE_SECS`.
+- On `SIGTERM` the server fails readiness, stops accepting connections and lets in-flight requests finish for at most `BULKPARSE_DRAIN_SECS`, then stops the workers and exits, closing any connection still open. Set `terminationGracePeriodSeconds` above `BULKPARSE_DRAIN_SECS`.
 - The image runs as UID 65532 with no shell. With `readOnlyRootFilesystem: true`, mount an `emptyDir` at `/tmp`, sized to (workers + queue) × max upload + workers × max response (uploads and the workers' staged replies share it).
 - Workers default to the CPU limit, so a `2` CPU limit gives 2 parallel parses.
 
