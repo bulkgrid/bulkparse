@@ -466,3 +466,52 @@ async fn readiness_fails_while_uploads_fill_every_slot() {
     }
     assert_eq!(get(&app, "/ready").await.status, StatusCode::OK);
 }
+
+// Markdown flattens the workbook's merged cells; JSON keeps them. Strictness
+// and the reported status follow the representation the client asked for.
+#[tokio::test]
+async fn strictness_and_status_follow_the_requested_output() {
+    let (_, app) = start(config());
+    let ledger = fixture("office-authored/ledger.xlsx");
+    let reply = send(
+        &app,
+        upload("/v1/parse?strict=true", "ledger.xlsx", &ledger),
+    )
+    .await;
+    assert_eq!(
+        reply.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&reply.body)
+    );
+    assert_eq!(reply.json()["status"], "complete");
+    let reply = send(
+        &app,
+        upload(
+            "/v1/parse?strict=true&output=markdown",
+            "ledger.xlsx",
+            &ledger,
+        ),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(reply.json()["code"], "incomplete");
+    let reply = send(
+        &app,
+        upload("/v1/parse?output=markdown", "ledger.xlsx", &ledger),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.headers["x-bulkparse-status"], "partial");
+    // A structurally partial document is still rejected under strict JSON.
+    let reply = send(
+        &app,
+        Request::post("/v1/parse?strict=true")
+            .header(header::CONTENT_TYPE, "application/pdf")
+            .body(Body::from(fixture("native-and-empty.pdf")))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(reply.json()["code"], "incomplete");
+}

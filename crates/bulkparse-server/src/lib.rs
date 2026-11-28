@@ -955,7 +955,11 @@ async fn handle_parse(
         .ok_or_else(|| (job_failure(Some(&JobError::DeadlineExceeded)), None))?;
     *filename_out = Some(upload.filename.clone());
     *bytes_out = Some(upload.bytes);
-    let options = params.options(&app.config);
+    // Strictness applies to the representation returned, so the worker
+    // parses leniently and the result is checked below: Markdown can lose
+    // structure (merged cells) that JSON keeps, and the reverse never holds.
+    let mut options = params.options(&app.config);
+    let strict = std::mem::take(&mut options.strict);
     let output = params.output.unwrap_or(Output::Json);
     let handle = match app.pool.try_submit(&upload.path, options, remaining) {
         Ok(handle) => handle,
@@ -1004,7 +1008,19 @@ async fn handle_parse(
     };
     match (report.status, report.conversion.take()) {
         (JobStatus::Complete | JobStatus::Partial, Some(conversion)) => {
-            Ok(render(conversion, report, output, request_id, started).await)
+            let structural = conversion.result.status == Status::Partial;
+            let (partial, diagnostics) = match output {
+                Output::Json => (structural, conversion.result.diagnostics.len()),
+                Output::Markdown => (
+                    structural || conversion.render_diagnostics.iter().any(|d| d.content_loss),
+                    conversion.render_diagnostics.len(),
+                ),
+            };
+            if strict && partial {
+                let message = bulkparse::Error::Incomplete(diagnostics).to_string();
+                return Err((conversion_failure("incomplete", &message), Some(report)));
+            }
+            Ok(render(conversion, report, output, partial, request_id, started).await)
         }
         _ => Err((job_failure(report.error.as_ref()), Some(report))),
     }
@@ -1014,6 +1030,7 @@ async fn render(
     conversion: Box<Conversion>,
     report: JobReport,
     output: Output,
+    partial: bool,
     request_id: &str,
     started: Instant,
 ) -> (Response, Outcome) {
@@ -1022,10 +1039,7 @@ async fn render(
         .pdf_inspection
         .as_ref()
         .map(|i| i.page_count);
-    let status = match conversion.result.status {
-        Status::Complete => "complete",
-        Status::Partial => "partial",
-    };
+    let status = if partial { "partial" } else { "complete" };
     let id = request_id.to_owned();
     let encoded = tokio::task::spawn_blocking(move || {
         let info = ServerInfo::new(&id, started, Some(&report));

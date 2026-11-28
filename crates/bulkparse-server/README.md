@@ -57,7 +57,7 @@ Parameters can be query parameters or multipart text fields. Unknown parameters 
 | `filename` | from upload | Name used for format detection with raw bodies. |
 | `input_format` | detected | Force an input format, e.g. `pdf`, `docx`. |
 | `images` | `true` | Include embedded images (base64) in `document.assets`, as the CLI does by default. `false` keeps responses small. |
-| `strict` | `false` | Fail (`422 incomplete`) instead of returning a partial result. |
+| `strict` | `false` | Fail (`422 incomplete`) instead of returning a partial result, judged for the requested `output`: JSON fails on parser-reported loss, Markdown also on loss from flattening (such as merged cells), as `bulkparse parse --strict --to <output>` does. |
 | `pdf_normalize_unicode` | `true` | As the CLI option of the same name. |
 | `max_pages` | 2000 | Lower the page limit for this request. Page ranges are not supported. |
 | `deadline_ms` | server deadline | Shorter deadline for this request; it cannot exceed the server's. |
@@ -71,7 +71,7 @@ The `200` response is the `ParseResult` JSON: `pdf_inspection`, `document` (bloc
 }
 ```
 
-`status: "partial"` is normal for PDFs. BulkParse reports formatting limitations it cannot rule out, and the response is still `200`. Every response, including errors, carries the `X-BulkParse-Version: <version>+<git sha>` and `X-Request-Id` headers. Parse responses also carry `X-BulkParse-Status`. A caller-supplied `X-Request-Id` (up to 64 characters from `[A-Za-z0-9-_.:]`) is echoed back.
+`status: "partial"` is normal for PDFs. BulkParse reports formatting limitations it cannot rule out, and the response is still `200`. Every response, including errors, carries the `X-BulkParse-Version: <version>+<git sha>` and `X-Request-Id` headers. Parse responses also carry `X-BulkParse-Status` (`complete` or `partial` for the representation returned). A caller-supplied `X-Request-Id` (up to 64 characters from `[A-Za-z0-9-_.:]`) is echoed back.
 
 Errors return `{"code": "...", "message": "...", "server": {...}}`:
 
