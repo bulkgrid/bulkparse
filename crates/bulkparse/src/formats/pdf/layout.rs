@@ -1517,7 +1517,10 @@ fn arrange_impl(
                         .text
                         .chars()
                         .all(|c| c.is_numeric() || ".()".contains(c));
+                    // A number joins only a title: two numeric fragments
+                    // side by side (chart labels "1" and "92.") stay apart.
                     if numbered
+                        && next.text.chars().any(char::is_alphabetic)
                         && (next.bold
                             || prev.bold
                             || next

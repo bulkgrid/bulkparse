@@ -209,3 +209,17 @@ fn a_second_marker_chains_onto_the_first() {
     ]);
     assert!(t.contains("Total*ᵃ"), "{t}");
 }
+
+#[test]
+fn separate_numeric_labels_are_not_joined_as_a_numbered_title() {
+    // Two chart labels on nearly one baseline, a little apart, with a
+    // footnote marker elsewhere on the line.
+    let t = text(&[
+        (8., 72., 300., "OCR-F1"),
+        (5., 100.9, 303., "5"),
+        (8., 200., 300., "1"),
+        (8., 217., 299.5, "92."),
+    ]);
+    assert!(t.contains("OCR-F1⁵"), "{t}");
+    assert!(!t.contains("1 92."), "{t}");
+}
