@@ -629,3 +629,24 @@ async fn an_empty_document_is_400_raw_or_multipart() {
     assert_eq!(reply.status, StatusCode::BAD_REQUEST);
     assert_eq!(reply.json()["code"], "bad_request");
 }
+
+#[tokio::test]
+async fn a_long_multibyte_filename_is_accepted() {
+    let (_, app) = start(config());
+    let name = format!(
+        "{}.md",
+        "临床试验方案"
+            .repeat(15)
+            .chars()
+            .take(86)
+            .collect::<String>()
+    );
+    let reply = send(&app, upload("/v1/parse", &name, b"# Title")).await;
+    assert_eq!(
+        reply.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&reply.body)
+    );
+    assert!(has_heading(&reply));
+}

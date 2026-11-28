@@ -739,7 +739,8 @@ impl Params {
 }
 
 /// Keep a safe basename for format detection and logging. Path separators,
-/// control characters and leading dots are removed; length is bounded.
+/// control characters and leading dots are removed; length is bounded in
+/// bytes.
 fn safe_filename(name: &str) -> Option<String> {
     let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
     let cleaned: String = base
@@ -756,21 +757,32 @@ fn safe_filename(name: &str) -> Option<String> {
     if cleaned.is_empty() {
         return None;
     }
-    // Keep the extension when shortening.
-    let mut chars: Vec<char> = cleaned.chars().collect();
-    if chars.len() > 120 {
-        let ext: Vec<char> = cleaned
-            .rsplit_once('.')
-            .map(|(_, e)| e.chars().take(10).collect())
-            .unwrap_or_default();
-        chars.truncate(100);
-        if !ext.is_empty() {
-            chars.push('.');
-            chars.extend(ext);
-        }
+    // Bound the name in bytes (file systems limit components to 255 bytes,
+    // and multibyte text reaches that long before 120 characters), keeping
+    // a short extension for format detection.
+    if cleaned.len() <= MAX_NAME_BYTES {
+        return Some(cleaned.to_owned());
     }
-    Some(chars.into_iter().collect())
+    let ext = cleaned
+        .rsplit_once('.')
+        .map(|(_, e)| e)
+        .filter(|e| !e.is_empty() && e.len() <= 16)
+        .unwrap_or("");
+    let budget = MAX_NAME_BYTES - if ext.is_empty() { 0 } else { ext.len() + 1 };
+    let mut end = budget.min(cleaned.len());
+    while !cleaned.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut name = cleaned[..end].trim_end().to_owned();
+    if !ext.is_empty() {
+        name.push('.');
+        name.push_str(ext);
+    }
+    Some(name)
 }
+
+/// Longest spooled file name, in bytes.
+const MAX_NAME_BYTES: usize = 120;
 
 fn filename_for_type(content_type: Option<&str>) -> &'static str {
     let mime = content_type
@@ -1419,7 +1431,20 @@ mod tests {
         assert_eq!(safe_filename("a\u{0}b.pdf").as_deref(), Some("a_b.pdf"));
         let long = format!("{}.pdf", "x".repeat(300));
         assert!(safe_filename(&long).unwrap().ends_with(".pdf"));
-        assert!(safe_filename(&long).unwrap().len() <= 111);
+        assert!(safe_filename(&long).unwrap().len() <= super::MAX_NAME_BYTES);
+        // Bounded in bytes: 86 CJK characters are 258 bytes in UTF-8, over
+        // the usual 255-byte file-name limit.
+        let wide = format!(
+            "{}.pdf",
+            "临床试验方案"
+                .repeat(15)
+                .chars()
+                .take(86)
+                .collect::<String>()
+        );
+        let safe = safe_filename(&wide).unwrap();
+        assert!(safe.len() <= 120, "{} bytes", safe.len());
+        assert!(safe.ends_with(".pdf"));
     }
 
     #[test]
