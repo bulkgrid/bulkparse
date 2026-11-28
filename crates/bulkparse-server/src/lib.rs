@@ -818,7 +818,6 @@ fn filename_for_type(content_type: Option<&str>) -> &'static str {
         }
         Some("text/markdown") => "document.md",
         Some("text/csv") => "document.csv",
-        Some("text/html") => "document.html",
         Some("text/plain") => "document.txt",
         _ => "document",
     }

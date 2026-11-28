@@ -47,7 +47,7 @@ curl -s -F file=@protocol.pdf -F output=markdown localhost:5003/v1/parse
 The document goes in either as:
 
 - multipart field `file`, where the part's filename is kept for format detection; or
-- a raw body, where the format comes from the `filename` parameter, `Content-Disposition`, `Content-Type` (`application/pdf`, DOCX/XLSX/PPTX types, `text/markdown`, `text/csv`, `text/plain`, `text/html`) or the content signature.
+- a raw body, where the format comes from the `filename` parameter, `Content-Disposition`, `Content-Type` (`application/pdf`, DOCX/XLSX/PPTX types, `text/markdown`, `text/csv`, `text/plain`) or the content signature.
 
 Parameters can be query parameters or multipart text fields. Unknown parameters are rejected with `400`.
 
