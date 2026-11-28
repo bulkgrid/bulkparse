@@ -82,6 +82,13 @@ pub(super) fn value(text: &str) -> bool {
                 .all(|c| c.is_ascii_digit() || "xX.,;()%-−+± :/[]".contains(c)))
 }
 
+/// Text that continues a wrapped line rather than starting a new label.
+fn continuation(text: &str) -> bool {
+    text.chars()
+        .next()
+        .is_some_and(|c| c.is_lowercase() || "([{".contains(c))
+}
+
 fn fragment(glyphs: &[Glyph], ids: Vec<usize>) -> Fragment {
     let mut text = String::new();
     let mut words = 1;
@@ -377,7 +384,9 @@ fn region(
     // the deeper label columns empty on its row, left-aligned under that
     // column's label in the row above, continues that label even when the
     // row's other cells hold the next row's values ("Systolic BP" /
-    // "(mmHg)" beside "End of treatment").
+    // "(mmHg)" beside "End of treatment"). It must also read as wrapped text,
+    // starting in lower case or with an opening bracket: a new group label
+    // ("Safety" over a blank detail cell) has the same geometry.
     let values_in = |c: usize| {
         let parts = data
             .iter()
@@ -404,6 +413,7 @@ fn region(
                 let Some(p) = previous else { return false };
                 let above: Vec<_> = rows[p].parts.iter().map(|q| (columns.of(q), q)).collect();
                 c + 1 < labels
+                    && continuation(&f.text)
                     && !deeper(c, &placed)
                     && deeper(c, &above)
                     && close(p, r, WRAP_GAP)

@@ -540,3 +540,25 @@ fn a_wrapped_label_beside_the_next_rows_values_stays_in_its_cell() {
     );
     assert_eq!(t.rows.len(), 5);
 }
+
+// A new outer group whose detail cell is blank ("Safety") is a row of its
+// own, not a continuation of the label above it.
+#[test]
+fn a_group_label_with_a_blank_detail_cell_keeps_its_own_row() {
+    let (tables, text, _) = parse(
+        "
+Population        Summary           Placebo    Treatment
+Intent to treat   All visits        81 (81%)   78 (78%)
+Safety                              98 (98%)   97 (97%)
+                  Prior treatment   37 (37%)   35 (35%)
+Efficacy          All visits        77 (77%)   76 (76%)
+",
+    );
+    assert_eq!(tables.len(), 1, "{text:?}");
+    let t = &tables[0];
+    assert_eq!(
+        t.find("Intent to treat"),
+        ["Intent to treat", "All visits", "81 (81%)", "78 (78%)"]
+    );
+    assert_eq!(t.find("Safety"), ["Safety", "", "98 (98%)", "97 (97%)"]);
+}
