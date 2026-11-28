@@ -43,7 +43,10 @@ pub(super) fn attach(glyphs: &mut [Glyph]) {
                     .then(|| offset(first.y - g.y, g.em).map(|kind| (b, kind)))
                     .flatten()
             });
-            if chained.is_some() && short(glyphs, &runs[k]) {
+            // Chained runs meet the same size limit as direct ones: a
+            // full-size ")." beside an index is text, not a script.
+            let small = chained.is_some_and(|(b, _)| first.em <= glyphs[b].em * MAX_SIZE);
+            if small && short(glyphs, &runs[k]) {
                 found[k] = chained;
                 changed = true;
             }

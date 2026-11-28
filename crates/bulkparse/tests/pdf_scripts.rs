@@ -223,3 +223,17 @@ fn separate_numeric_labels_are_not_joined_as_a_numbered_title() {
     assert!(t.contains("OCR-F1⁵"), "{t}");
     assert!(!t.contains("1 92."), "{t}");
 }
+
+#[test]
+fn a_chained_run_must_still_be_smaller_than_its_base() {
+    // "Pr(θₐ)." with a small index on θ: the full-size ")." beside the index
+    // is ordinary text, not a script of the index's base.
+    let t = text(&[
+        (10., 72., 700., "Pr\\(T"),
+        (8., 96.5, 700., "a"),
+        (5., 101.5, 698.5, "i"),
+        (10., 104.6, 702., "\\)."),
+    ]);
+    assert!(!t.contains('⁾') && !t.contains('₎'), "{t}");
+    assert!(t.contains(")."), "{t}");
+}
