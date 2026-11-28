@@ -71,7 +71,7 @@ The `200` response is the `ParseResult` JSON: `pdf_inspection`, `document` (bloc
 }
 ```
 
-`status: "partial"` is normal for PDFs. BulkParse reports formatting limitations it cannot rule out, and the response is still `200`. Every response, including errors, carries the `X-BulkParse-Version: <version>+<git sha>` and `X-Request-Id` headers. Parse responses also carry `X-BulkParse-Status` (`complete` or `partial` for the representation returned). A caller-supplied `X-Request-Id` (up to 64 characters from `[A-Za-z0-9-_.:]`) is echoed back.
+`status: "partial"` is normal for PDFs. BulkParse reports formatting limitations it cannot rule out, and the response is still `200`. Every response, including errors, carries the `X-BulkParse-Version: <version>+<git sha>` and `X-Request-Id` headers. Parse responses also carry `X-BulkParse-Status`: `complete` or `partial` for the representation returned, `failed` on a parse error. A caller-supplied `X-Request-Id` (up to 64 characters from `[A-Za-z0-9-_.:]`) is echoed back.
 
 Errors return `{"code": "...", "message": "...", "server": {...}}`:
 

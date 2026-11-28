@@ -283,7 +283,23 @@ pub fn router(app: Arc<App>) -> Router {
         // Upload size is enforced while streaming to disk (`receive`), not by
         // axum's 2 MB default for buffered extractors such as `Multipart`.
         .layer(DefaultBodyLimit::disable())
+        // Router-generated responses (404, 405) get the same version and
+        // request-id headers as the handlers' own.
+        .layer(axum::middleware::from_fn_with_state(app.clone(), versioned))
         .with_state(app)
+}
+
+async fn versioned(
+    State(app): State<Arc<App>>,
+    request: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let id = app.request_id(request.headers());
+    let mut response = next.run(request).await;
+    if !response.headers().contains_key("x-request-id") {
+        common_headers(response.headers_mut(), &id);
+    }
+    response
 }
 
 /// Bind, serve until SIGTERM/SIGINT, then drain in-flight requests and stop
@@ -1118,7 +1134,12 @@ async fn parse(
                 code: Some(failure.code),
                 pages: None,
             };
-            (error_response(&failure, &info, retry), outcome)
+            let mut response = error_response(&failure, &info, retry);
+            response.headers_mut().insert(
+                HeaderName::from_static("x-bulkparse-status"),
+                HeaderValue::from_static("failed"),
+            );
+            (response, outcome)
         }
     };
     log(&serde_json::json!({

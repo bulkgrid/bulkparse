@@ -650,3 +650,26 @@ async fn a_long_multibyte_filename_is_accepted() {
     );
     assert!(has_heading(&reply));
 }
+
+#[tokio::test]
+async fn error_responses_carry_the_documented_headers() {
+    let (_, app) = start(config());
+    let reply = send(&app, upload("/v1/parse?nope=1", "a.md", b"# A")).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert_versioned(&reply);
+    assert_eq!(reply.headers["x-bulkparse-status"], "failed");
+    let reply = get(&app, "/v2/parse").await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    assert_versioned(&reply);
+    let reply = send(
+        &app,
+        Request::get("/v1/parse")
+            .header("x-request-id", "probe-405")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_versioned(&reply);
+    assert_eq!(reply.headers["x-request-id"], "probe-405");
+}
