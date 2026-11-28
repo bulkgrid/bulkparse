@@ -18,71 +18,39 @@ pub(super) fn attach(glyphs: &mut [Glyph]) {
         .filter(|&i| glyphs[i].rotation == 0 && !glyphs[i].text.trim().is_empty())
         .collect();
     ink.sort_by(|&a, &b| glyphs[a].y.total_cmp(&glyphs[b].y));
-    for run in runs(glyphs, &ink) {
-        let first = &glyphs[run[0]];
-        let last = &glyphs[*run.last().unwrap()];
-        let (em, y) = (first.em, first.y);
-        let chars: usize = run
-            .iter()
-            .map(|&i| {
-                glyphs[i]
-                    .text
-                    .chars()
-                    .filter(|c| !c.is_whitespace())
-                    .count()
-            })
-            .sum();
-        if chars > MAX_RUN {
-            continue;
-        }
-        // Candidate bases lie within a few base sizes vertically.
-        let low = ink.partition_point(|&i| glyphs[i].y < y - em * 3.);
-        let high = ink.partition_point(|&i| glyphs[i].y <= y + em * 3.);
-        let mut base = None;
-        for &b in &ink[low..high] {
-            if run.contains(&b) {
+    let runs = runs(glyphs, &ink);
+    // Every attachment is decided on the original geometry and applied at the
+    // end, so moving one marker never changes the decision for another (a
+    // subscript and a superscript on one glyph, `rₜᵖ`).
+    let mut found: Vec<Option<(usize, Kind)>> =
+        runs.iter().map(|run| base_of(glyphs, &ink, run)).collect();
+    // A marker directly beside an attached marker, and off the same base,
+    // chains onto that base (`Total*ᵃ`).
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for k in 0..runs.len() {
+            if found[k].is_some() {
                 continue;
             }
-            let g = &glyphs[b];
-            if em > g.em * MAX_SIZE {
-                continue;
-            }
-            let Some(kind) = offset(y - g.y, g.em) else {
-                continue;
-            };
-            let after = first.x - g.end;
-            let before = g.x - last.end;
-            let near = |gap: f64| gap >= -0.15 * g.em && gap <= 0.5 * g.em;
-            // A marker follows the end of a word or precedes its start, never
-            // a glyph inside one ("lin⁷e"): the base must have no neighbour
-            // on its own line on the marker's side.
-            let beside = |edge: f64, ahead: bool| {
-                ink[low..high].iter().any(|&h| {
-                    let o = &glyphs[h];
-                    h != b
-                        && !run.contains(&h)
-                        && (o.y - g.y).abs() <= g.em * 0.1
-                        && if ahead {
-                            o.x > edge - 0.15 * g.em && o.x <= edge + 0.3 * g.em
-                        } else {
-                            o.end < edge + 0.15 * g.em && o.end >= edge - 0.3 * g.em
-                        }
-                })
-            };
-            // Prefer the glyph the marker follows; a marker in front of a
-            // word (a footnote definition) attaches to the word after it.
-            let rank = if near(after) && !beside(g.end, true) {
-                0
-            } else if near(before) && !beside(g.x, false) {
-                1
-            } else {
-                continue;
-            };
-            if base.is_none_or(|(r, _, _)| rank < r) {
-                base = Some((rank, b, kind));
+            let (first, last) = (&glyphs[runs[k][0]], &glyphs[*runs[k].last().unwrap()]);
+            let chained = (0..runs.len()).find_map(|j| {
+                let (b, _) = found[j]?;
+                let g = &glyphs[b];
+                let (a_first, a_last) = (&glyphs[runs[j][0]], &glyphs[*runs[j].last().unwrap()]);
+                let near = |gap: f64| gap >= -0.15 * g.em && gap <= 0.5 * g.em;
+                (near(first.x - a_last.end) || near(a_first.x - last.end))
+                    .then(|| offset(first.y - g.y, g.em).map(|kind| (b, kind)))
+                    .flatten()
+            });
+            if chained.is_some() && short(glyphs, &runs[k]) {
+                found[k] = chained;
+                changed = true;
             }
         }
-        let Some((_, b, kind)) = base else {
+    }
+    for (run, found) in runs.iter().zip(found) {
+        let Some((b, kind)) = found else {
             continue;
         };
         let (base_y, base_text) = (glyphs[b].y, glyphs[b].text.clone());
@@ -102,7 +70,7 @@ pub(super) fn attach(glyphs: &mut [Glyph]) {
                 .chars()
                 .filter(|c| c.is_alphanumeric())
                 .all(|c| script(c) != c);
-        for &i in &run {
+        for &i in run {
             let g = &mut glyphs[i];
             g.y = base_y;
             if convert {
@@ -110,6 +78,77 @@ pub(super) fn attach(glyphs: &mut [Glyph]) {
             }
         }
     }
+}
+
+fn short(glyphs: &[Glyph], run: &[usize]) -> bool {
+    run.iter()
+        .map(|&i| {
+            glyphs[i]
+                .text
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .count()
+        })
+        .sum::<usize>()
+        <= MAX_RUN
+}
+
+/// The glyph a run is a script of, and which kind, if any.
+fn base_of(glyphs: &[Glyph], ink: &[usize], run: &[usize]) -> Option<(usize, Kind)> {
+    if !short(glyphs, run) {
+        return None;
+    }
+    let first = &glyphs[run[0]];
+    let last = &glyphs[*run.last().unwrap()];
+    let (em, y) = (first.em, first.y);
+    // Candidate bases lie within a few base sizes vertically.
+    let low = ink.partition_point(|&i| glyphs[i].y < y - em * 3.);
+    let high = ink.partition_point(|&i| glyphs[i].y <= y + em * 3.);
+    let mut base: Option<(u8, usize, Kind)> = None;
+    for &b in &ink[low..high] {
+        if run.contains(&b) {
+            continue;
+        }
+        let g = &glyphs[b];
+        if em > g.em * MAX_SIZE {
+            continue;
+        }
+        let Some(kind) = offset(y - g.y, g.em) else {
+            continue;
+        };
+        let after = first.x - g.end;
+        let before = g.x - last.end;
+        let near = |gap: f64| gap >= -0.15 * g.em && gap <= 0.5 * g.em;
+        // A marker follows the end of a word or precedes its start, never
+        // a glyph inside one ("lin⁷e"): the base must have no neighbour on
+        // its own line on the marker's side.
+        let beside = |edge: f64, ahead: bool| {
+            ink[low..high].iter().any(|&h| {
+                let o = &glyphs[h];
+                h != b
+                    && !run.contains(&h)
+                    && (o.y - g.y).abs() <= g.em * 0.1
+                    && if ahead {
+                        o.x > edge - 0.15 * g.em && o.x <= edge + 0.3 * g.em
+                    } else {
+                        o.end < edge + 0.15 * g.em && o.end >= edge - 0.3 * g.em
+                    }
+            })
+        };
+        // Prefer the glyph the marker follows; a marker in front of a word
+        // (a footnote definition) attaches to the word after it.
+        let rank = if near(after) && !beside(g.end, true) {
+            0
+        } else if near(before) && !beside(g.x, false) {
+            1
+        } else {
+            continue;
+        };
+        if base.is_none_or(|(r, _, _)| rank < r) {
+            base = Some((rank, b, kind));
+        }
+    }
+    base.map(|(_, b, kind)| (b, kind))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -159,3 +159,30 @@ fn a_marker_without_full_unicode_forms_stays_plain_in_place() {
     let t = text(&[(10., 72., 500., "P"), (6., 78.3, 498., "out")]);
     assert_eq!(t, "Pₒᵤₜ");
 }
+
+#[test]
+fn a_subscript_and_superscript_on_one_glyph_both_attach() {
+    // r with subscript t and superscript p set one above the other.
+    let t = text(&[
+        (10., 72., 500., "r"),
+        (6., 78.3, 498., "t"),
+        (6., 78.3, 504., "p"),
+        (10., 90., 500., "rate"),
+    ]);
+    assert!(t.contains('ₜ') && t.contains('ᵖ'), "{t}");
+    assert!(
+        !t.lines().any(|l| l.trim() == "p" || l.trim() == "t"),
+        "{t}"
+    );
+}
+
+#[test]
+fn a_second_marker_chains_onto_the_first() {
+    // A raised asterisk, then a footnote letter set slightly higher.
+    let t = text(&[
+        (10., 72., 400., "Total"),
+        (6., 102.3, 404., "*"),
+        (6., 106., 405.5, "a"),
+    ]);
+    assert!(t.contains("Total*ᵃ"), "{t}");
+}
