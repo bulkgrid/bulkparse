@@ -1,5 +1,5 @@
 //! Tables laid out only by whitespace, without rules or numeric columns that
-//! the earlier detectors need: clinical table shells (`xx (xx%)`, `0.xxx`),
+//! the earlier detectors need: statistical table shells (`xx (xx%)`, `0.xxx`),
 //! summary listings and small scored scales. Runs last, on glyphs every other
 //! detector left unclaimed, so ruled tables keep priority.
 //!

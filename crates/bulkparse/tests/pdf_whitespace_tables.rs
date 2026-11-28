@@ -1,5 +1,5 @@
 #![cfg(feature = "pdf")]
-//! Tables drawn without rules, laid out only by whitespace, as in clinical
+//! Tables drawn without rules, laid out only by whitespace, as in statistical
 //! table shells and listings. Each case is a generated Courier page written as
 //! ASCII art: runs separated by two or more spaces become separate text
 //! objects at their character column, so the gaps are real geometry.
