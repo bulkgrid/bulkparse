@@ -929,6 +929,33 @@ fn safe_filename(name: &str) -> Option<String> {
 /// Longest spooled file name, in bytes.
 const MAX_NAME_BYTES: usize = 120;
 
+/// Decode an RFC 5987 extended value, `charset'language'percent-encoded`,
+/// in UTF-8 or ISO-8859-1. `None` if it is malformed or another charset.
+fn decode_extended(value: &str) -> Option<String> {
+    let mut parts = value.splitn(3, '\'');
+    let (charset, _language, encoded) = (parts.next()?, parts.next()?, parts.next()?);
+    let raw = encoded.as_bytes();
+    let mut bytes = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%' && i + 2 < raw.len() {
+            let hex = std::str::from_utf8(&raw[i + 1..i + 3]).ok()?;
+            bytes.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            bytes.push(raw[i]);
+            i += 1;
+        }
+    }
+    if charset.eq_ignore_ascii_case("utf-8") {
+        String::from_utf8(bytes).ok()
+    } else if charset.eq_ignore_ascii_case("iso-8859-1") {
+        Some(bytes.into_iter().map(char::from).collect())
+    } else {
+        None
+    }
+}
+
 /// The filename in a Content-Disposition value: `filename*` (RFC 5987,
 /// UTF-8 or ISO-8859-1) if present, else `filename`, quoted or not.
 /// Parameter names are case-insensitive and quoted values may contain `;`.
@@ -960,32 +987,13 @@ fn disposition_filename(value: &str) -> Option<String> {
             key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
         })
     };
-    if let Some(extended) = find("filename*") {
-        let mut parts = extended.splitn(3, '\'');
-        let (charset, _language, encoded) = (parts.next()?, parts.next()?, parts.next()?);
-        let mut bytes = Vec::new();
-        let raw = encoded.as_bytes();
-        let mut i = 0;
-        while i < raw.len() {
-            if raw[i] == b'%' && i + 2 < raw.len() {
-                let hex = std::str::from_utf8(&raw[i + 1..i + 3]).ok()?;
-                bytes.push(u8::from_str_radix(hex, 16).ok()?);
-                i += 3;
-            } else {
-                bytes.push(raw[i]);
-                i += 1;
-            }
-        }
-        let decoded = if charset.eq_ignore_ascii_case("utf-8") {
-            String::from_utf8(bytes).ok()
-        } else if charset.eq_ignore_ascii_case("iso-8859-1") {
-            Some(bytes.into_iter().map(char::from).collect())
-        } else {
-            None
-        };
-        if decoded.is_some() {
-            return decoded;
-        }
+    // An extended name that cannot be decoded, or decodes to nothing usable,
+    // must not hide a valid plain name.
+    if let Some(name) = find("filename*")
+        .and_then(decode_extended)
+        .filter(|n| safe_filename(n).is_some())
+    {
+        return Some(name);
     }
     let plain = find("filename")?;
     match plain.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
@@ -1650,6 +1658,11 @@ mod tests {
             Some("y.csv")
         );
         assert_eq!(name("inline").as_deref(), None);
+        // An unusable extended name falls back to a valid plain one.
+        for broken in ["UTF-8''r%GGsum.csv", "broken", "UTF-8''", "UTF-8''%2F%2F"] {
+            let header = format!("attachment; filename=\"fallback.csv\"; filename*={broken}");
+            assert_eq!(name(&header).as_deref(), Some("fallback.csv"), "{header}");
+        }
     }
 
     #[cfg(unix)]
