@@ -119,13 +119,27 @@ fn base_of(glyphs: &[Glyph], ink: &[usize], run: &[usize]) -> Option<(usize, Kin
         let Some(kind) = offset(y - g.y, g.em) else {
             continue;
         };
-        // A script belongs to a letter or digit. Closing punctuation can
-        // carry a footnote marker ("planned.³") but never a subscript, and
-        // an operator is never a base: a fraction's small raised numerator
-        // after "−" or "=" is not an exponent.
+        // A script belongs to a letter or digit, or (superscripts only) to a
+        // symbol that ends a word or stands as a mark of its own: "test*$",
+        // "equilibrium?¹²", "PD-L1–ᵃ", "●%". An operator standing apart is
+        // never a base: a fraction's small raised numerator after "−" or "="
+        // is not an exponent, and nothing carries a subscript but a letter
+        // or digit ("p,₃").
         let alphanumeric = g.text.chars().any(char::is_alphanumeric);
-        let closing = g.text.chars().all(|c| ".,;:)]}%'\"’”".contains(c));
-        if !(alphanumeric || (closing && kind == Kind::Super)) {
+        let operator = g
+            .text
+            .chars()
+            .all(|c| "+-−–—=<>×÷/±≤≥~^|([{∗·⋅∙".contains(c));
+        let ends_word = || {
+            ink[low..high].iter().any(|&h| {
+                let o = &glyphs[h];
+                h != b
+                    && (o.y - g.y).abs() <= g.em * 0.1
+                    && (o.end - g.x).abs() <= g.em * 0.15
+                    && o.text.chars().any(char::is_alphanumeric)
+            })
+        };
+        if !(alphanumeric || (kind == Kind::Super && (!operator || ends_word()))) {
             continue;
         }
         let after = first.x - g.end;
@@ -149,9 +163,11 @@ fn base_of(glyphs: &[Glyph], ink: &[usize], run: &[usize]) -> Option<(usize, Kin
         };
         // Prefer the glyph the marker follows; a marker in front of a word
         // (a footnote definition) attaches to the word after it.
+        // A symbol takes a marker after it ("test*$"), never one in front of
+        // it: a raised term before "∗ 100%" is a numerator.
         let rank = if near(after) && !beside(g.end, true) {
             0
-        } else if near(before) && !beside(g.x, false) {
+        } else if alphanumeric && near(before) && !beside(g.x, false) {
             1
         } else {
             continue;

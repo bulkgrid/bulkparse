@@ -173,6 +173,10 @@ fn a_raised_numerator_beside_an_operator_is_not_a_script() {
     // Nor is a raised term after "=".
     let t = text(&[(10., 72., 600., "R ="), (6., 90.5, 604., "b-e")]);
     assert!(!t.contains('ᵇ') && !t.contains('ᵉ'), "{t}");
+    // Nor a raised numerator just before a multiplication sign: a symbol
+    // takes a marker after it, never one in front of it.
+    let t = text(&[(6., 72., 504., "b-e"), (10., 83.5, 500., "* 100%")]);
+    assert!(!t.contains('ᵇ') && !t.contains('ᵉ'), "{t}");
 }
 
 #[test]
@@ -236,4 +240,113 @@ fn a_chained_run_must_still_be_smaller_than_its_base() {
     ]);
     assert!(!t.contains('⁾') && !t.contains('₎'), "{t}");
     assert!(t.contains(")."), "{t}");
+}
+
+#[test]
+fn a_footnote_after_a_word_ending_in_a_symbol_stays_after_it() {
+    let t = text(&[
+        (10., 72., 700., "Urine pregnancy test*"),
+        (6., 198.3, 704., "$"),
+    ]);
+    assert!(t.contains("test*$"), "{t}");
+    let t = text(&[(10., 72., 600., "equilibrium?"), (6., 144.3, 604., "12")]);
+    assert!(t.contains("equilibrium?¹²"), "{t}");
+    let t = text(&[(10., 72., 500., "PD-L1-"), (6., 108.3, 504., "a")]);
+    assert!(t.contains("PD-L1-ᵃ"), "{t}");
+    // A standalone mark (an "X" in a schedule cell is a letter; a "*" alone
+    // is a symbol) still carries its marker.
+    let t = text(&[(10., 72., 400., "*"), (6., 78.3, 404., "4")]);
+    assert!(t.contains("*⁴"), "{t}");
+}
+
+/// A ruled two-column table with one footnoted procedure and one marked cell.
+fn ruled_table() -> Vec<u8> {
+    let mut content = String::from("0.5 w\n");
+    for y in [720, 700, 680, 660] {
+        content.push_str(&format!("72 {y} m 330 {y} l S\n"));
+    }
+    for x in [72, 250, 330] {
+        content.push_str(&format!("{x} 660 m {x} 720 l S\n"));
+    }
+    for (size, x, y, text) in [
+        (10., 76., 706., "Procedure"),
+        (10., 254., 706., "Visit 1"),
+        (10., 76., 686., "Urine pregnancy test*"),
+        (6., 202.3, 690., "$"),
+        (10., 254., 686., "X"),
+        (10., 76., 666., "Window"),
+        (10., 254., 666., "15"),
+        (6., 266.5, 670., "7"),
+    ] {
+        content.push_str(&format!("BT /F1 {size} Tf {x} {y} Td ({text}) Tj ET\n"));
+    }
+    let mut doc = Document::with_version("1.5");
+    let font =
+        doc.add_object(dictionary! {"Type"=>"Font","Subtype"=>"Type1","BaseFont"=>"Courier"});
+    let pages = doc.new_object_id();
+    let stream = doc.add_object(Stream::new(dictionary! {}, content.into_bytes()));
+    let page = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Resources" => dictionary! {"Font"=>dictionary!{"F1"=>font}},
+        "Contents" => stream,
+    });
+    doc.objects.insert(
+        pages,
+        Object::Dictionary(dictionary! {"Type"=>"Pages","Count"=>1,"Kids"=>vec![page.into()]}),
+    );
+    let catalog = doc.add_object(dictionary! {"Type"=>"Catalog","Pages"=>pages});
+    doc.trailer.set("Root", catalog);
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn markers_stay_in_their_table_cells_after_their_text() {
+    let result = Parser::default()
+        .parse_bytes(&ruled_table(), Some("x.pdf"))
+        .unwrap();
+    let rows: Vec<Vec<String>> = result
+        .document
+        .blocks
+        .iter()
+        .find_map(|b| match &b.content {
+            BlockContent::Table { rows, .. } => Some(
+                rows.iter()
+                    .map(|r| {
+                        r.iter()
+                            .map(|c| {
+                                c.blocks
+                                    .iter()
+                                    .filter_map(|b| match &b.content {
+                                        BlockContent::Paragraph { inlines } => Some(
+                                            inlines
+                                                .iter()
+                                                .map(|i| match i {
+                                                    Inline::Text { text } => text.as_str(),
+                                                    _ => " ",
+                                                })
+                                                .collect::<String>(),
+                                        ),
+                                        _ => None,
+                                    })
+                                    .collect::<String>()
+                            })
+                            .collect()
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .expect("a ruled table");
+    assert!(
+        rows.contains(&vec!["Urine pregnancy test*$".to_string(), "X".to_string()]),
+        "{rows:?}"
+    );
+    assert!(
+        rows.contains(&vec!["Window".to_string(), "15⁷".to_string()]),
+        "{rows:?}"
+    );
 }
