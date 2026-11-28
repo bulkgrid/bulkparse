@@ -341,7 +341,9 @@ pub async fn serve(config: Config) -> std::io::Result<()> {
 
 /// Serve `app` on any axum listener until `shutdown` completes, then drain.
 /// Each connection's writes time out after `write_timeout` without progress.
-pub async fn serve_with<L>(
+/// Internal: `serve` is the public entry point; tests drive this one over
+/// in-memory connections.
+async fn serve_with<L>(
     app: Arc<App>,
     listener: L,
     shutdown: impl Future<Output = ()> + Send + 'static,
@@ -1540,6 +1542,9 @@ fn timestamp() -> String {
         now.subsec_millis()
     )
 }
+
+#[cfg(test)]
+mod transport_tests;
 
 #[cfg(test)]
 mod tests {

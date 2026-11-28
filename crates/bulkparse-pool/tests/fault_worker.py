@@ -40,5 +40,14 @@ while True:
         sys.stdout.buffer.write(struct.pack('<I', 1) + b'!')
         sys.stdout.buffer.flush()
         continue
+    if path.name == 'large':
+        # A converted result with a large Markdown rendering, for transport
+        # tests that need a response bigger than socket buffers.
+        send({'type': 'converted', 'id': job['id'], 'conversion': {
+            'document': {'schema_version': '0.8', 'format': 'text', 'blocks': [], 'assets': []},
+            'status': 'complete', 'diagnostics': [], 'coverage': [],
+            'parser_version': 'test-peer', 'render_diagnostics': [],
+            'markdown': 'A line of test peer output.\n' * 12000}})
+        continue
     send({'type': 'failed', 'id': job['id'] + (path.name == 'wrong-id'),
           'code': 'fixture_ok', 'message': 'test peer processed request'})
