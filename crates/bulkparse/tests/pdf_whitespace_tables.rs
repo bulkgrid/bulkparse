@@ -569,6 +569,17 @@ Urine Volume    Baseline   120 (10%)   121 (11%)
 Temperature     Day 1      101 (1%)    102 (2%)
 Pulse           Day 1      81 (18%)    86 (16%)
 ",
+        // Enough rows after the ambiguous one to form a table of their own:
+        // the rejected candidate's rows stay text, so no retry starts there.
+        "
+Measure            Visit      Placebo     Treatment
+Systolic Blood     Baseline   120 (10%)   121 (11%)
+Pressure                      124 (14%)   122 (12%)
+Temperature        Day 1      101 (1%)    102 (2%)
+Pulse              Day 1      81 (18%)    86 (16%)
+Respiratory Rate   Day 1      76 (16%)    81 (18%)
+Heart Rate         Day 1      68 (8%)     72 (12%)
+",
     ] {
         assert_no_table(art);
     }

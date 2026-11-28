@@ -305,7 +305,7 @@ pub(super) fn extract(
             continue;
         }
         match region(glyphs, &rows, &taken, seed, ctx)? {
-            Some((table, members)) => {
+            Region::Table(table, members) => {
                 let last = *members.iter().max().unwrap();
                 for r in members {
                     taken[r] = true;
@@ -316,20 +316,37 @@ pub(super) fn extract(
                 tables.push(table);
                 seed = last + 1;
             }
-            None => seed += 1,
+            // Its rows stay text: no later candidate may start inside it.
+            Region::Ambiguous(members) => {
+                let last = *members.iter().max().unwrap();
+                for r in members {
+                    taken[r] = true;
+                }
+                seed = last + 1;
+            }
+            Region::None => seed += 1,
         }
     }
     Ok(tables)
 }
 
-/// The table grown from a data row, and the rows it claims.
+enum Region {
+    /// A table and the rows it claims.
+    Table(Table, Vec<usize>),
+    /// A candidate rejected because a row's label association is ambiguous;
+    /// all its rows keep their text output.
+    Ambiguous(Vec<usize>),
+    None,
+}
+
+/// The table grown from a data row.
 fn region(
     glyphs: &[Glyph],
     rows: &[Row],
     taken: &[bool],
     seed: usize,
     ctx: &mut Context<'_>,
-) -> Result<Option<(Table, Vec<usize>)>, Error> {
+) -> Result<Region, Error> {
     let em = rows[seed].em;
     let close = |a: usize, b: usize, limit: f64| rows[a].y - rows[b].y <= em * limit;
     // Body rows below the seed: data, partial rows and short labels, with at
@@ -354,12 +371,12 @@ fn region(
         .filter(|r| r.data())
         .collect();
     if data.len() < 3 {
-        return Ok(None);
+        return Ok(Region::None);
     }
     let columns = Columns::new(&data, em);
     let ncols = columns.spans.len();
     if ncols < 3 {
-        return Ok(None);
+        return Ok(Region::None);
     }
     // Leading group labels sit in the label column only.
     let mut top = seed;
@@ -425,7 +442,7 @@ fn region(
                 // A wrapped label ("Systolic Blood" / "Pressure") and a new
                 // group ("Safety" over a blank detail cell) look the same;
                 // publish neither reading as a table.
-                return Ok(None);
+                return Ok(Region::Ambiguous(body.clone()));
             }
             continues.push(under && continuation(&f.text));
         }
@@ -462,7 +479,7 @@ fn region(
     }
     // A column model that does not fit its own data rows is not a table.
     if collisions * 5 > data.len() {
-        return Ok(None);
+        return Ok(Region::None);
     }
     // At least two columns right of the labels hold values in most rows.
     let mut value_columns = 0;
@@ -483,12 +500,12 @@ fn region(
         }
     }
     if value_columns < 2 {
-        return Ok(None);
+        return Ok(Region::None);
     }
 
     let header = headings(rows, taken, top, &columns, em, ctx)?;
     if header.is_none() && data.len() < 4 {
-        return Ok(None);
+        return Ok(Region::None);
     }
     let (header_rows, header_lines) = header.unwrap_or_default();
     let headed = header_rows.len();
@@ -539,7 +556,7 @@ fn region(
         header_rows: headed,
         rows: out,
     };
-    Ok(Some((table, members)))
+    Ok(Region::Table(table, members))
 }
 
 /// A fragment of the row list: (row, fragment index).
