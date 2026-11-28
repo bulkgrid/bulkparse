@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/bulkparse", "crates/bulkparse-cli", "crates/bulkparse-pool", "crates/bulkparse-ocr", "crates/bulkparse-ocr-native", "bindings/node", "bindings/python", "bindings/wasm"]
+members = ["crates/bulkparse", "crates/bulkparse-cli", "crates/bulkparse-pool", "crates/bulkparse-server", "crates/bulkparse-ocr", "crates/bulkparse-ocr-native", "bindings/node", "bindings/python", "bindings/wasm"]
 default-members = ["crates/bulkparse", "crates/bulkparse-cli"]
 resolver = "2"
 

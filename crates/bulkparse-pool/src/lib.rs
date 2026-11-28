@@ -6,8 +6,9 @@
 #![forbid(unsafe_code)]
 
 mod process;
-#[allow(dead_code)] // Protocol helpers are shared with the separately built child endpoint.
 mod protocol;
+/// The child-process endpoint, for hosts that embed it in their own binary.
+pub mod worker;
 
 use bulkparse::{Conversion, Options, Status};
 use serde::Serialize;
