@@ -116,6 +116,15 @@ fn base_of(glyphs: &[Glyph], ink: &[usize], run: &[usize]) -> Option<(usize, Kin
         let Some(kind) = offset(y - g.y, g.em) else {
             continue;
         };
+        // A script belongs to a letter or digit. Closing punctuation can
+        // carry a footnote marker ("planned.³") but never a subscript, and
+        // an operator is never a base: a fraction's small raised numerator
+        // after "−" or "=" is not an exponent.
+        let alphanumeric = g.text.chars().any(char::is_alphanumeric);
+        let closing = g.text.chars().all(|c| ".,;:)]}%'\"’”".contains(c));
+        if !(alphanumeric || (closing && kind == Kind::Super)) {
+            continue;
+        }
         let after = first.x - g.end;
         let before = g.x - last.end;
         let near = |gap: f64| gap >= -0.15 * g.em && gap <= 0.5 * g.em;

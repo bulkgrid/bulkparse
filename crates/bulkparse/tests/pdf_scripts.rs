@@ -161,6 +161,29 @@ fn a_marker_without_full_unicode_forms_stays_plain_in_place() {
 }
 
 #[test]
+fn a_raised_numerator_beside_an_operator_is_not_a_script() {
+    // "14 − 5.6/k": the fraction's numerator sits small and raised just after
+    // the minus; it is not an exponent of the operator.
+    let t = text(&[
+        (10., 72., 700., "ln(Re) + 14 -"),
+        (6., 153.5, 704., "5.6"),
+        (6., 155., 694., "k"),
+    ]);
+    assert!(!t.contains('⁵') && !t.contains('⁶'), "{t}");
+    // Nor is a raised term after "=".
+    let t = text(&[(10., 72., 600., "R ="), (6., 90.5, 604., "b-e")]);
+    assert!(!t.contains('ᵇ') && !t.contains('ᵉ'), "{t}");
+}
+
+#[test]
+fn punctuation_carries_a_footnote_but_never_a_subscript() {
+    let t = text(&[(10., 72., 700., "as planned."), (6., 138.3, 704., "3")]);
+    assert!(t.contains("planned.³"), "{t}");
+    let t = text(&[(10., 72., 600., "p,"), (6., 84.3, 598., "3")]);
+    assert!(!t.contains('₃'), "{t}");
+}
+
+#[test]
 fn a_subscript_and_superscript_on_one_glyph_both_attach() {
     // r with subscript t and superscript p set one above the other.
     let t = text(&[
