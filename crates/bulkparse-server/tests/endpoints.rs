@@ -24,6 +24,7 @@ fn config() -> Config {
         max_response_bytes: 64 * 1024 * 1024,
         max_jobs_per_worker: 100,
         retry_after_secs: 7,
+        write_timeout: Duration::from_secs(30),
         temp_dir: std::env::temp_dir(),
         warm_up: false,
     }
@@ -514,4 +515,29 @@ async fn strictness_and_status_follow_the_requested_output() {
     .await;
     assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(reply.json()["code"], "incomplete");
+}
+
+// A response holds its admission slot until its body has been sent, so
+// completed results waiting for slow readers count against the bound.
+#[tokio::test]
+async fn unsent_responses_keep_their_admission_slots() {
+    let mut c = config();
+    c.queue = 1;
+    let (_, app) = start(c);
+    let mut held = Vec::new();
+    for name in ["a.md", "b.md"] {
+        let response = app
+            .clone()
+            .oneshot(upload("/v1/parse", name, b"# Held"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        held.push(response);
+    }
+    assert_eq!(get(&app, "/metrics").await.json()["admitted"], 2);
+    let reply = send(&app, upload("/v1/parse", "c.md", b"# Refused")).await;
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+    drop(held);
+    let reply = send(&app, upload("/v1/parse", "d.md", b"# Accepted")).await;
+    assert_eq!(reply.status, StatusCode::OK);
 }

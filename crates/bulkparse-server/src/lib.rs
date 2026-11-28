@@ -17,12 +17,15 @@ use bulkparse_pool::{JobError, JobReport, JobStatus, Pool, PoolConfig, SubmitErr
 use http_body_util::BodyExt;
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::io::AsyncWriteExt;
-use tokio::sync::Semaphore;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const GIT_SHA: &str = env!("BULKPARSE_GIT_SHA");
@@ -48,6 +51,9 @@ pub struct Config {
     pub max_response_bytes: usize,
     pub max_jobs_per_worker: usize,
     pub retry_after_secs: u64,
+    /// A connection whose response write makes no progress for this long is
+    /// closed, releasing the response and its admission slot.
+    pub write_timeout: Duration,
     pub temp_dir: PathBuf,
     /// Run one tiny conversion at startup before reporting ready.
     pub warm_up: bool,
@@ -99,6 +105,7 @@ impl Config {
             max_response_bytes: env_or("BULKPARSE_MAX_RESPONSE_BYTES", 256 * 1024 * 1024)?,
             max_jobs_per_worker: env_or("BULKPARSE_MAX_JOBS_PER_WORKER", 500)?,
             retry_after_secs: env_or("BULKPARSE_RETRY_AFTER_SECS", 5)?,
+            write_timeout: Duration::from_secs(env_or("BULKPARSE_WRITE_TIMEOUT_SECS", 30)?),
             temp_dir: std::env::var_os("BULKPARSE_TMPDIR")
                 .filter(|v| !v.is_empty())
                 .map_or_else(std::env::temp_dir, PathBuf::from),
@@ -123,6 +130,9 @@ impl Config {
         }
         if !(1024..=1024 * 1024 * 1024).contains(&self.max_response_bytes) {
             return Err("BULKPARSE_MAX_RESPONSE_BYTES must be 1 KiB-1 GiB".into());
+        }
+        if self.write_timeout.is_zero() {
+            return Err("BULKPARSE_WRITE_TIMEOUT_SECS must be positive".into());
         }
         if self.max_jobs_per_worker == 0 {
             return Err("BULKPARSE_MAX_JOBS_PER_WORKER must be positive".into());
@@ -285,6 +295,7 @@ pub async fn serve(config: Config) -> std::io::Result<()> {
     let c = &app.config;
     log(&serde_json::json!({
         "event": "listening", "address": listener.local_addr()?.to_string(),
+        "write_timeout_secs": c.write_timeout.as_secs(),
         "build": build_id(), "workers": c.workers, "queue": c.queue,
         "deadline_secs": c.deadline.as_secs(), "max_upload_bytes": c.max_upload_bytes,
         "max_response_bytes": c.max_response_bytes,
@@ -294,6 +305,10 @@ pub async fn serve(config: Config) -> std::io::Result<()> {
         tokio::spawn(async move { warm.warm_up().await });
     }
     let stopping = app.clone();
+    let listener = StallListener {
+        inner: listener,
+        limit: app.config.write_timeout,
+    };
     axum::serve(listener, router(app.clone()))
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
@@ -304,6 +319,135 @@ pub async fn serve(config: Config) -> std::io::Result<()> {
         .await?;
     app.shutdown();
     Ok(())
+}
+
+/// Accepts TCP connections whose writes time out when the peer stops
+/// reading, so a stalled client cannot hold a response open indefinitely.
+struct StallListener {
+    inner: tokio::net::TcpListener,
+    limit: Duration,
+}
+
+impl axum::serve::Listener for StallListener {
+    type Io = StallTimeout<tokio::net::TcpStream>;
+    type Addr = std::net::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let (io, addr) = axum::serve::Listener::accept(&mut self.inner).await;
+        (StallTimeout::new(io, self.limit), addr)
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.inner.local_addr()
+    }
+}
+
+/// An I/O stream whose writes fail with `TimedOut` after `limit` without
+/// progress. Reads are untouched (idle keep-alive connections are fine).
+struct StallTimeout<T> {
+    inner: T,
+    limit: Duration,
+    stalled: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<T> StallTimeout<T> {
+    fn new(inner: T, limit: Duration) -> Self {
+        Self {
+            inner,
+            limit,
+            stalled: None,
+        }
+    }
+
+    /// Called when a write is pending: arm the timer, fail once it fires.
+    fn pending<R>(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<R>> {
+        let limit = self.limit;
+        let timer = self
+            .stalled
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(limit)));
+        match timer.as_mut().poll(cx) {
+            Poll::Ready(()) => Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "response write stalled",
+            ))),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn progress<R>(
+        &mut self,
+        poll: Poll<std::io::Result<R>>,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<R>> {
+        match poll {
+            Poll::Pending => self.pending(cx),
+            ready => {
+                self.stalled = None;
+                ready
+            }
+        }
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for StallTimeout<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for StallTimeout<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let poll = Pin::new(&mut self.inner).poll_write(cx, buf);
+        self.progress(poll, cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let poll = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        self.progress(poll, cx)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let poll = Pin::new(&mut self.inner).poll_flush(cx);
+        self.progress(poll, cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// A response body sent in bounded chunks that keeps the request's admission
+/// permit until the last chunk has been taken (or the response is dropped).
+fn admitted_body(body: Vec<u8>, permit: OwnedSemaphorePermit) -> Body {
+    const CHUNK: usize = 256 * 1024;
+    let chunks = futures_util::stream::unfold(
+        (Bytes::from(body), Some(permit)),
+        |(mut rest, permit)| async move {
+            if rest.is_empty() {
+                drop(permit);
+                return None;
+            }
+            let chunk = rest.split_to(rest.len().min(CHUNK));
+            Some((Ok::<_, std::convert::Infallible>(chunk), (rest, permit)))
+        },
+    );
+    Body::from_stream(chunks)
 }
 
 async fn shutdown_signal() {
@@ -987,7 +1131,6 @@ async fn handle_parse(
     let report = tokio::task::spawn_blocking(move || {
         let report = handle.wait();
         drop(upload);
-        drop(permit);
         report
     })
     .await;
@@ -1020,7 +1163,10 @@ async fn handle_parse(
                 let message = bulkparse::Error::Incomplete(diagnostics).to_string();
                 return Err((conversion_failure("incomplete", &message), Some(report)));
             }
-            Ok(render(conversion, report, output, partial, request_id, started).await)
+            Ok(render(
+                conversion, report, output, partial, permit, request_id, started,
+            )
+            .await)
         }
         _ => Err((job_failure(report.error.as_ref()), Some(report))),
     }
@@ -1031,6 +1177,7 @@ async fn render(
     report: JobReport,
     output: Output,
     partial: bool,
+    permit: OwnedSemaphorePermit,
     request_id: &str,
     started: Instant,
 ) -> (Response, Outcome) {
@@ -1064,7 +1211,7 @@ async fn render(
     };
     match encoded {
         Ok(Ok((body, content_type))) => {
-            let mut response = (StatusCode::OK, body).into_response();
+            let mut response = (StatusCode::OK, admitted_body(body, permit)).into_response();
             let headers = response.headers_mut();
             headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
             headers.insert(
@@ -1145,6 +1292,34 @@ fn timestamp() -> String {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn a_write_without_progress_times_out() {
+        use tokio::io::AsyncWriteExt;
+        // The far end never reads, so the 64-byte pipe fills and stalls.
+        let (near, _far) = tokio::io::duplex(64);
+        let mut io = super::StallTimeout::new(near, Duration::from_millis(100));
+        let started = std::time::Instant::now();
+        let error = io.write_all(&[0u8; 4096]).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn a_reader_that_keeps_up_never_times_out() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (near, mut far) = tokio::io::duplex(64);
+        let reader = tokio::spawn(async move {
+            let mut all = Vec::new();
+            far.read_to_end(&mut all).await.unwrap();
+            all.len()
+        });
+        let mut io = super::StallTimeout::new(near, Duration::from_millis(100));
+        io.write_all(&[1u8; 64 * 1024]).await.unwrap();
+        io.shutdown().await.unwrap();
+        drop(io);
+        assert_eq!(reader.await.unwrap(), 64 * 1024);
+    }
+
     use super::*;
 
     #[test]

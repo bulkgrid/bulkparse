@@ -99,10 +99,11 @@ Errors return `{"code": "...", "message": "...", "server": {...}}`:
 | `BULKPARSE_MAX_RESPONSE_BYTES` | `268435456` (256 MiB) | Maximum serialized result from a worker |
 | `BULKPARSE_MAX_JOBS_PER_WORKER` | `500` | Recycle a worker process after this many jobs |
 | `BULKPARSE_RETRY_AFTER_SECS` | `5` | `Retry-After` on `503` |
+| `BULKPARSE_WRITE_TIMEOUT_SECS` | `30` | Close a connection whose response write makes no progress for this long |
 | `BULKPARSE_TMPDIR` | system temp (`/tmp` in the image) | Upload spool. Needs about (workers + queue) × max upload of free space |
 | `BULKPARSE_WORKER_PATH` | this binary | Use a separately built `bulkparse-worker` instead |
 
-At most `workers + queue` requests are admitted at once. Further requests get `503` immediately, before their upload is read. Memory therefore scales with the worker count, not with the number of clients.
+At most `workers + queue` requests are admitted at once, from the start of the upload until the response has been sent. Further requests get `503` immediately, before their upload is read. A client that stops reading its response is disconnected after `BULKPARSE_WRITE_TIMEOUT_SECS`, which releases its slot. Memory therefore scales with the worker count, not with the number of clients.
 
 ## Logs
 
