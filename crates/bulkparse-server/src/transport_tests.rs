@@ -50,10 +50,54 @@ where
     }
 }
 
+/// An in-memory transport that reports vectored-write support or not; hyper
+/// copies response bytes into its own buffer for scalar-only transports.
+struct Transport {
+    io: tokio::io::DuplexStream,
+    vectored: bool,
+}
+
+impl AsyncRead for Transport {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Transport {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write_vectored(cx, bufs)
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.vectored
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
 /// Serve one in-memory connection with a 4 KiB buffer and request the test
 /// peer's large result as Markdown.
 async fn serve_one(
     c: Config,
+    vectored: bool,
 ) -> (
     Arc<App>,
     tokio::io::DuplexStream,
@@ -65,7 +109,10 @@ async fn serve_one(
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let server = tokio::spawn(serve_with(
         app.clone(),
-        OneConnection(Some(server_io)),
+        OneConnection(Some(Transport {
+            io: server_io,
+            vectored,
+        })),
         async move {
             let _ = stopped.await;
         },
@@ -89,13 +136,19 @@ async fn read_prefix(client: &mut tokio::io::DuplexStream) {
 // not only until the body stream reaches its end.
 #[tokio::test]
 async fn the_slot_is_held_while_the_transport_still_holds_the_response() {
-    let (app, mut client, _stop, _server) = serve_one(config()).await;
+    for vectored in [true, false] {
+        slot_held_until_delivered(vectored).await;
+    }
+}
+
+async fn slot_held_until_delivered(vectored: bool) {
+    let (app, mut client, _stop, _server) = serve_one(config(), vectored).await;
     read_prefix(&mut client).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
         app.admitted(),
         1,
-        "slot released with most of the response unsent"
+        "slot released with most of the response unsent (vectored: {vectored})"
     );
     // Read to the end of the chunked body.
     let mut rest = Vec::new();
@@ -120,7 +173,7 @@ async fn graceful_shutdown_stops_after_its_drain_budget() {
     let mut c = config();
     c.write_timeout = Duration::from_millis(400);
     c.drain_timeout = Duration::from_millis(500);
-    let (_app, mut client, stop, server) = serve_one(c).await;
+    let (_app, mut client, stop, server) = serve_one(c, true).await;
     read_prefix(&mut client).await;
     let reader = tokio::spawn(async move {
         let mut byte = [0u8; 16];

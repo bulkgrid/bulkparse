@@ -478,12 +478,24 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for StallTimeout<T> {
         cx: &mut Context<'_>,
         bufs: &[std::io::IoSlice<'_>],
     ) -> Poll<std::io::Result<usize>> {
-        let poll = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        let poll = if self.inner.is_write_vectored() {
+            Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+        } else {
+            let first = bufs
+                .iter()
+                .find(|b| !b.is_empty())
+                .map_or(&[][..], |b| &b[..]);
+            Pin::new(&mut self.inner).poll_write(cx, first)
+        };
         self.progress(poll, cx)
     }
 
+    /// Always vectored, so hyper queues the response's own `Bytes` instead of
+    /// copying them into its buffer and dropping them: the admission permit
+    /// those bytes own is then held until they are written, whatever the
+    /// transport supports.
     fn is_write_vectored(&self) -> bool {
-        self.inner.is_write_vectored()
+        true
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
