@@ -1323,6 +1323,17 @@ fn line_end_hyphen(previous: &str, next: &str) -> bool {
             || (word.chars().count() >= 2 && word.chars().all(char::is_uppercase)))
 }
 
+// The physical next line of the same paragraph: same type size, below the
+// previous line, and overlapping it horizontally. Superscripts and fragments of
+// a neighbouring column can sit between two lines in reading order.
+fn continues_below(previous: &Line, next: &Line) -> bool {
+    let em = previous.em.max(next.em);
+    (previous.em - next.em).abs() <= em * 0.15
+        && previous.y - next.y >= previous.em.min(next.em) * 0.6
+        && next.x < previous.end
+        && next.end > previous.x
+}
+
 fn strip_soft_hyphen(out: &mut String) {
     if out.ends_with('\u{ad}') {
         out.pop();
@@ -1736,7 +1747,7 @@ fn arrange_impl(
                 }
             } else if p.y - l.y > 1.7 * p.em.max(l.em) || l.y > p.y + p.em * 0.5 {
                 out.push_str("\n\n");
-            } else if hyphen {
+            } else if hyphen && continues_below(p, l) {
                 // The next line completes the hyphenated word. Keep the word
                 // whole instead of leaving a line break inside it.
                 strip_soft_hyphen(&mut out);

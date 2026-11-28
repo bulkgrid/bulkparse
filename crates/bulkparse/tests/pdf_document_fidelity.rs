@@ -357,3 +357,74 @@ fn json_schema_describes_furniture() {
     assert_eq!(back, result.document);
     assert!(back.blocks.iter().any(|b| b.furniture.is_some()));
 }
+
+// /Type is required in font dictionaries but often omitted by writers.
+// Rejecting such fonts dropped every text run on every page of a protocol.
+#[test]
+fn fonts_without_a_type_entry_are_still_decoded() {
+    let mut doc = Document::with_version("1.5");
+    let truetype = doc.add_object(dictionary! {
+        "Subtype" => "TrueType",
+        "BaseFont" => "ABCDEF+ArialMT",
+        "Encoding" => "WinAnsiEncoding",
+    });
+    let type1 = doc.add_object(dictionary! {"Subtype" => "Type1", "BaseFont" => "Courier"});
+    let bytes = finish(
+        doc,
+        dictionary! {"Font"=>dictionary!{"F1"=>truetype, "F2"=>type1}}.into(),
+        vec![
+            b"BT /F1 12 Tf 1 0 0 1 72 700 Tm (Version: 1.2, Date: 19OCT2021) Tj ET
+            BT /F2 12 Tf 1 0 0 1 72 680 Tm (University of Pittsburgh) Tj ET"
+                .to_vec(),
+        ],
+    );
+    let result = parse(&bytes);
+    let md = result.to_markdown().text;
+    assert!(md.contains("Version: 1.2, Date: 19OCT2021"), "{md}");
+    assert!(md.contains("University of Pittsburgh"), "{md}");
+    assert!(
+        !result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "pdf_font_error"),
+        "{:?}",
+        result.diagnostics
+    );
+}
+
+// A hyphen joins only the line directly below it, in the same type size and
+// overlapping it horizontally. Superscripts placed between the lines and text
+// from a neighbouring column must not be glued onto the hyphenated word.
+#[test]
+fn hyphen_joins_require_the_continuation_line_below() {
+    let bytes = courier(vec![
+        "BT /F1 10 Tf 1 0 0 1 72 700 Tm (newly diagnosed AML or high-) Tj ET
+         BT /F1 6 Tf 1 0 0 1 150 694 Tm (2) Tj ET
+         BT /F1 10 Tf 1 0 0 1 72 688 Tm (risk myelodysplastic syndrome.) Tj ET
+         BT /F1 10 Tf 1 0 0 1 72 600 Tm (12-) Tj ET
+         BT /F1 10 Tf 1 0 0 1 300 588 Tm (Week) Tj ET"
+            .into(),
+    ]);
+    let result = parse(&bytes);
+    let text: String = result
+        .document
+        .blocks
+        .iter()
+        .filter_map(block_text)
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    assert!(!text.contains("high-2"), "{text}");
+    assert!(!text.contains("12-Week"), "{text}");
+    // An ordinary continuation directly below still joins.
+    let joined = parse(&courier(vec![
+        "BT /F1 10 Tf 1 0 0 1 72 700 Tm (severity was Mild-) Tj 0 -12 Td (Moderate in most cases.) Tj ET"
+            .into(),
+    ]));
+    let joined: String = joined
+        .document
+        .blocks
+        .iter()
+        .filter_map(block_text)
+        .collect();
+    assert!(joined.contains("Mild-Moderate in most"), "{joined}");
+}

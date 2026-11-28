@@ -4,6 +4,8 @@
 
 - PDF: decode simple TrueType fonts without an `/Encoding` entry as WinAnsi. Word/Ghostscript subsets no longer drop right single quotes (`Alzheimer’s`), curly double quotes or en/em dashes, and straight apostrophes are no longer turned into U+2019.
 - PDF: keep evident compounds hyphenated across a line break together (`ADAS-` / `Cog` → `ADAS-Cog`, `12-` / `week` → `12-week`) instead of leaving a line break inside the word. The printed hyphen is kept. Ambiguous lowercase breaks (typeset `compati-` / `bility`) keep the printed line break. A soft hyphen at a line end is removed.
+- PDF: decode fonts whose dictionary omits the required `/Type /Font` entry instead of dropping their text. One public protocol lost 98% of its text to this.
+- PDF: join a hyphenated line break only when the continuation is the physical next line: same type size, below, and horizontally overlapping. Superscripts and neighbouring-column fragments read between the two lines are no longer glued onto the word (`high-2`, `27-Prior`).
 - PDF: keep an outline number with its title when a tab stop separates them (`4.` ⇥ `STUDY DESIGN` → heading `4. STUDY DESIGN`).
 - PDF: mark running page headers and footers with a new optional block field `furniture` (`page_header` / `page_footer`), detected from text repeated at the top or bottom page edge on at least three pages. Markdown still renders them but never joins them with body text across pages. Rust code that builds `Block` with a struct literal must add `furniture: None`.
 
