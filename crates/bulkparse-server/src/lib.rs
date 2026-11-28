@@ -647,7 +647,31 @@ fn bad(message: impl Into<String>) -> Failure {
     Failure::new(StatusCode::BAD_REQUEST, "bad_request", message)
 }
 
+/// Multipart framing and option fields allowed beyond the file limit.
+const MULTIPART_OVERHEAD: usize = 64 * 1024;
+/// Longest accepted option value.
+const MAX_FIELD_BYTES: usize = 1024;
+
 impl Params {
+    /// Names `set` accepts (including the refused page-range names, which get
+    /// their own message).
+    fn known(key: &str) -> bool {
+        [
+            "output",
+            "to",
+            "filename",
+            "input_format",
+            "strict",
+            "images",
+            "pdf_normalize_unicode",
+            "max_pages",
+            "deadline_ms",
+            "pages",
+            "page_range",
+        ]
+        .contains(&key)
+    }
+
     fn set(&mut self, key: &str, value: &str) -> Result<(), Failure> {
         let flag = |v: &str| match v {
             "true" | "1" | "yes" => Ok(true),
@@ -852,6 +876,16 @@ fn body_error(error: impl std::fmt::Display, limit: usize) -> Failure {
     }
 }
 
+/// Multipart errors wrap the body's own error; axum reports a length limit
+/// hit anywhere in the stream as 413.
+fn multipart_error(error: axum::extract::multipart::MultipartError, limit: usize) -> Failure {
+    if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        too_large(limit)
+    } else {
+        body_error(error, limit)
+    }
+}
+
 /// Stream the document to disk, collecting any multipart option fields.
 async fn receive(app: &App, request: Request, params: &mut Params) -> Result<Upload, Failure> {
     let limit = app.config.max_upload_bytes;
@@ -862,7 +896,7 @@ async fn receive(app: &App, request: Request, params: &mut Params) -> Result<Upl
         .and_then(|v| v.parse::<u64>().ok())
     {
         // Allow multipart framing overhead; the file itself is checked exactly.
-        if length > limit as u64 + 64 * 1024 {
+        if length > (limit + MULTIPART_OVERHEAD) as u64 {
             return Err(too_large(limit));
         }
     }
@@ -874,6 +908,14 @@ async fn receive(app: &App, request: Request, params: &mut Params) -> Result<Upl
         .as_deref()
         .is_some_and(|t| t.to_ascii_lowercase().starts_with("multipart/form-data"))
     {
+        // Count the whole multipart stream, framing and option fields
+        // included, even without Content-Length; the file is checked exactly.
+        let (parts, body) = request.into_parts();
+        let body = Body::new(http_body_util::Limited::new(
+            body,
+            limit + MULTIPART_OVERHEAD,
+        ));
+        let request = Request::from_parts(parts, body);
         let mut multipart = Multipart::from_request(request, &())
             .await
             .map_err(|e| bad(format!("invalid multipart body: {e}")))?;
@@ -881,7 +923,7 @@ async fn receive(app: &App, request: Request, params: &mut Params) -> Result<Upl
         while let Some(mut field) = multipart
             .next_field()
             .await
-            .map_err(|e| body_error(e, limit))?
+            .map_err(|e| multipart_error(e, limit))?
         {
             let name = field.name().unwrap_or_default().to_owned();
             if name == "file" {
@@ -894,16 +936,30 @@ async fn receive(app: &App, request: Request, params: &mut Params) -> Result<Upl
                     .or_else(|| params.filename.as_deref().and_then(safe_filename))
                     .unwrap_or_else(|| filename_for_type(field.content_type()).to_owned());
                 let (mut current, mut file) = create_upload(&app.config.temp_dir, filename).await?;
-                while let Some(chunk) = field.chunk().await.map_err(|e| body_error(e, limit))? {
+                while let Some(chunk) =
+                    field.chunk().await.map_err(|e| multipart_error(e, limit))?
+                {
                     write_chunk(&mut file, &mut current, &chunk, limit).await?;
                 }
                 file.flush().await.map_err(|e| body_error(e, limit))?;
                 upload = Some(current);
             } else {
-                let value = field.text().await.map_err(|e| body_error(e, limit))?;
-                if value.len() > 1024 {
-                    return Err(bad(format!("{name}: value too long")));
+                // Refuse unknown names before reading, and cap values while
+                // reading rather than after collecting them.
+                if !Params::known(&name) {
+                    return Err(bad(format!("unknown parameter {name:?}")));
                 }
+                let mut value = Vec::new();
+                while let Some(chunk) =
+                    field.chunk().await.map_err(|e| multipart_error(e, limit))?
+                {
+                    if value.len() + chunk.len() > MAX_FIELD_BYTES {
+                        return Err(bad(format!("{name}: value too long")));
+                    }
+                    value.extend_from_slice(&chunk);
+                }
+                let value = String::from_utf8(value)
+                    .map_err(|_| bad(format!("{name}: value is not UTF-8")))?;
                 params.set(&name, value.trim())?;
             }
         }

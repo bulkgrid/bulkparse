@@ -541,3 +541,37 @@ async fn unsent_responses_keep_their_admission_slots() {
     let reply = send(&app, upload("/v1/parse", "d.md", b"# Accepted")).await;
     assert_eq!(reply.status, StatusCode::OK);
 }
+
+fn streamed_multipart(content_type: String, body: Vec<u8>) -> Request<Body> {
+    // No Content-Length: limits must hold while the body streams.
+    Request::post("/v1/parse")
+        .header(header::CONTENT_TYPE, content_type)
+        .body(Body::from_stream(futures_stream(body)))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn multipart_fields_are_bounded_while_reading() {
+    let mut c = config();
+    c.max_upload_bytes = 1024;
+    let (_, app) = start(c);
+    // An unknown field is refused by name, before its contents are read.
+    let junk = "x".repeat(32 * 1024);
+    let (content_type, body) = multipart("a.md", b"# A", &[("junk", &junk)]);
+    let reply = send(&app, streamed_multipart(content_type, body)).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert!(
+        reply.json()["message"]
+            .as_str()
+            .unwrap()
+            .contains("unknown parameter"),
+        "{:?}",
+        reply.json()
+    );
+    // Many small valid fields still count against the body limit.
+    let fields: Vec<(&str, &str)> = (0..5000).map(|_| ("images", "true")).collect();
+    let (content_type, body) = multipart("a.md", b"# A", &fields);
+    let reply = send(&app, streamed_multipart(content_type, body)).await;
+    assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(reply.json()["code"], "too_large");
+}
