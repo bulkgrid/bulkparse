@@ -77,7 +77,7 @@ Errors return `{"code": "...", "message": "...", "server": {...}}`:
 
 | HTTP | `code` | When |
 | --- | --- | --- |
-| 400 | `bad_request` | Unknown or invalid parameter, missing `file`, empty body |
+| 400 | `bad_request` | Unknown or invalid parameter, missing `file`, empty body or empty `file` |
 | 413 | `too_large` | Upload over `BULKPARSE_MAX_UPLOAD_BYTES` |
 | 415 | `unsupported_format` | Format not supported or not detectable |
 | 422 | `malformed`, `encrypted`, `incomplete`, `resource_limit` | Document cannot be parsed within its limits |

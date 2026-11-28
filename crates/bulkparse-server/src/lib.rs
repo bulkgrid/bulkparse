@@ -964,6 +964,9 @@ async fn receive(app: &App, request: Request, params: &mut Params) -> Result<Upl
             }
         }
         let mut upload = upload.ok_or_else(|| bad("multipart body has no `file` field"))?;
+        if upload.bytes == 0 {
+            return Err(bad("empty file"));
+        }
         // A form `filename` names an unnamed file part, wherever it appears;
         // a part's own name always wins.
         if let Some(name) = params.filename.as_deref().and_then(safe_filename) {

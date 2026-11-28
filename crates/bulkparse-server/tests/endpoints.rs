@@ -612,3 +612,20 @@ async fn multipart_filename_precedence_is_by_provenance() {
     assert_eq!(reply.status, StatusCode::OK);
     assert!(has_heading(&reply), "{:?}", reply.json());
 }
+
+#[tokio::test]
+async fn an_empty_document_is_400_raw_or_multipart() {
+    let (_, app) = start(config());
+    let reply = send(
+        &app,
+        Request::post("/v1/parse?filename=empty.md")
+            .header(header::CONTENT_TYPE, "text/markdown")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    let reply = send(&app, upload("/v1/parse", "empty.md", b"")).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert_eq!(reply.json()["code"], "bad_request");
+}
