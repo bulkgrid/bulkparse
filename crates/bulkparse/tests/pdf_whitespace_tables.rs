@@ -611,3 +611,29 @@ Pulse            Day 1      81 (18%)    86 (16%)
     );
     assert_eq!(t.row(t.header_rows + 1), ["", "", "124 (14%)", "122 (12%)"]);
 }
+
+// A title over the label column and the first value column must not widen
+// past column 0 (this panicked with an index of usize::MAX).
+#[test]
+fn a_heading_starting_at_the_first_column_never_widens_past_it() {
+    let (tables, text, _) = parse(
+        "
+Participant disposition
+             Screened     Enrolled
+Adults       70 (70%)     61 (61%)
+Children     40 (40%)     32 (32%)
+Seniors      30 (30%)     21 (21%)
+Repeat       24 (24%)     19 (19%)
+",
+    );
+    assert_eq!(tables.len(), 1, "{text:?}");
+    let t = &tables[0];
+    assert_eq!(t.find("Adults"), ["Adults", "70 (70%)", "61 (61%)"]);
+    assert!(
+        text.iter().any(|t| t.contains("Participant disposition"))
+            || t.rows
+                .iter()
+                .flatten()
+                .any(|(c, _)| c.contains("Participant disposition"))
+    );
+}

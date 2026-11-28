@@ -179,14 +179,14 @@ impl Columns {
                             .enumerate()
                             .all(|(j, &(x, y))| j == k || c < x || c > y)
                 };
-                let wider = [(a.wrapping_sub(1), b), (a, b + 1)]
-                    .into_iter()
-                    .filter(|&(x, y)| free(if x < a { x } else { y }))
-                    .min_by(|&p, &q| {
-                        (centre(p) - middle)
-                            .abs()
-                            .total_cmp(&(centre(q) - middle).abs())
-                    });
+                // Candidates only with an in-bounds, free new column.
+                let left = a.checked_sub(1).filter(|&c| free(c)).map(|c| (c, b));
+                let right = Some(b + 1).filter(|&c| free(c)).map(|c| (a, c));
+                let wider = left.into_iter().chain(right).min_by(|&p, &q| {
+                    (centre(p) - middle)
+                        .abs()
+                        .total_cmp(&(centre(q) - middle).abs())
+                });
                 match wider {
                     Some(w)
                         if (centre(w) - middle).abs() + em * 0.5
