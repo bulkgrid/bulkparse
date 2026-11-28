@@ -220,3 +220,73 @@ async fn graceful_shutdown_stops_after_its_drain_budget() {
         "{total} bytes: the response was not cut off"
     );
 }
+
+// A drain cutoff that lands mid-upload ends that request without panicking
+// the detached connection task (a panic there is otherwise invisible).
+#[tokio::test]
+async fn a_cutoff_during_an_upload_closes_it_cleanly() {
+    static CLOSE_PANICS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let previous = Arc::new(std::panic::take_hook());
+    let chained = previous.clone();
+    std::panic::set_hook(Box::new(move |info| {
+        if info.to_string().contains("after completion") {
+            CLOSE_PANICS.fetch_add(1, Ordering::SeqCst);
+        } else {
+            chained(info);
+        }
+    }));
+
+    let spool = tempfile::tempdir().unwrap();
+    let mut c = config();
+    c.drain_timeout = Duration::from_millis(100);
+    c.temp_dir = spool.path().to_path_buf();
+    let app = App::new(c).unwrap();
+    let (server_io, mut client) = tokio::io::duplex(4096);
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(serve_with(
+        app.clone(),
+        OneConnection(Some(Transport {
+            io: server_io,
+            vectored: true,
+        })),
+        async move {
+            let _ = stopped.await;
+        },
+    ));
+    let head = "POST /v1/parse?filename=a.txt HTTP/1.1\r\nHost: test\r\n\
+                Content-Type: text/plain\r\nContent-Length: 12\r\n\r\nhalf a";
+    client.write_all(head.as_bytes()).await.unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    while app.admitted() == 0 {
+        assert!(Instant::now() < end, "upload never admitted");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    // Let the connection task see the close and finish.
+    let mut buf = vec![0u8; 4096];
+    let ended = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match client.read(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+        }
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let panics = CLOSE_PANICS.load(Ordering::SeqCst);
+    // Remove this hook (releasing its clone) before restoring the previous.
+    drop(std::panic::take_hook());
+    if let Ok(hook) = Arc::try_unwrap(previous) {
+        std::panic::set_hook(hook);
+    }
+    assert!(ended.is_ok(), "connection still open after the cutoff");
+    assert_eq!(panics, 0, "a connection task panicked at the cutoff");
+    assert_eq!(app.admitted(), 0);
+    assert_eq!(std::fs::read_dir(spool.path()).unwrap().count(), 0);
+}

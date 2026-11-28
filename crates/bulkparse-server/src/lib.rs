@@ -423,8 +423,9 @@ struct StallTimeout<T> {
     inner: T,
     limit: Duration,
     stalled: Option<Pin<Box<tokio::time::Sleep>>>,
-    /// Completes when the server closes all connections (drain cutoff).
-    closing: Pin<Box<dyn Future<Output = ()> + Send>>,
+    /// Completes when the server closes all connections (drain cutoff);
+    /// `None` once it has, so it is never polled after completion.
+    closing: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
 }
 
 /// Closes every accepted connection at once: their next read or write
@@ -459,19 +460,24 @@ impl<T> StallTimeout<T> {
             inner,
             limit,
             stalled: None,
-            closing: Box::pin(closer.closed()),
+            closing: Some(Box::pin(closer.closed())),
         }
     }
 
     /// Fails once the server has closed all connections.
     fn check_open(&mut self, cx: &mut Context<'_>) -> std::io::Result<()> {
-        match self.closing.as_mut().poll(cx) {
-            Poll::Ready(()) => Err(std::io::Error::new(
-                std::io::ErrorKind::ConnectionAborted,
-                "server closed the connection at shutdown",
-            )),
-            Poll::Pending => Ok(()),
+        let open = match self.closing.as_mut() {
+            Some(closing) => closing.as_mut().poll(cx).is_pending(),
+            None => false,
+        };
+        if open {
+            return Ok(());
         }
+        self.closing = None;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::ConnectionAborted,
+            "server closed the connection at shutdown",
+        ))
     }
 
     /// Called when a write is pending: arm the timer, fail once it fires.
@@ -1623,6 +1629,32 @@ mod transport_tests;
 
 #[cfg(test)]
 mod tests {
+    // After the closer fires, every later read, write and flush fails;
+    // none may poll the completed close future again (that panics).
+    #[tokio::test]
+    async fn a_closed_connection_fails_every_later_poll() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let closer = std::sync::Arc::new(super::Closer::default());
+        let (near, _far) = tokio::io::duplex(64);
+        let mut io = super::StallTimeout::new(near, Duration::from_secs(5), closer.clone());
+        closer.close();
+        for _ in 0..3 {
+            let mut buf = [0u8; 4];
+            assert_eq!(
+                io.read(&mut buf).await.unwrap_err().kind(),
+                std::io::ErrorKind::ConnectionAborted
+            );
+            assert_eq!(
+                io.write(b"x").await.unwrap_err().kind(),
+                std::io::ErrorKind::ConnectionAborted
+            );
+            assert_eq!(
+                io.flush().await.unwrap_err().kind(),
+                std::io::ErrorKind::ConnectionAborted
+            );
+        }
+    }
+
     #[test]
     fn content_disposition_filenames_are_parsed_by_syntax() {
         use super::disposition_filename as name;
