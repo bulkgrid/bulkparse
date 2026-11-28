@@ -320,14 +320,28 @@ pub async fn serve(config: Config) -> std::io::Result<()> {
         let warm = app.clone();
         tokio::spawn(async move { warm.warm_up().await });
     }
-    let stopping = app.clone();
+    serve_with(app, listener, shutdown_signal()).await
+}
+
+/// Serve `app` on any axum listener until `shutdown` completes, then drain.
+/// Each connection's writes time out after `write_timeout` without progress.
+pub async fn serve_with<L>(
+    app: Arc<App>,
+    listener: L,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()>
+where
+    L: axum::serve::Listener,
+    L::Addr: std::fmt::Debug,
+{
     let listener = StallListener {
         inner: listener,
         limit: app.config.write_timeout,
     };
+    let stopping = app.clone();
     axum::serve(listener, router(app.clone()))
         .with_graceful_shutdown(async move {
-            shutdown_signal().await;
+            shutdown.await;
             // Fail readiness first so the load balancer stops routing here.
             stopping.ready.store(false, Ordering::Release);
             log(&serde_json::json!({"event": "shutting_down"}));
@@ -337,16 +351,16 @@ pub async fn serve(config: Config) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Accepts TCP connections whose writes time out when the peer stops
-/// reading, so a stalled client cannot hold a response open indefinitely.
-struct StallListener {
-    inner: tokio::net::TcpListener,
+/// Accepts connections whose writes time out when the peer stops reading,
+/// so a stalled client cannot hold a response open indefinitely.
+struct StallListener<L> {
+    inner: L,
     limit: Duration,
 }
 
-impl axum::serve::Listener for StallListener {
-    type Io = StallTimeout<tokio::net::TcpStream>;
-    type Addr = std::net::SocketAddr;
+impl<L: axum::serve::Listener> axum::serve::Listener for StallListener<L> {
+    type Io = StallTimeout<L::Io>;
+    type Addr = L::Addr;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         let (io, addr) = axum::serve::Listener::accept(&mut self.inner).await;
@@ -448,21 +462,35 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for StallTimeout<T> {
     }
 }
 
-/// A response body sent in bounded chunks that keeps the request's admission
-/// permit until the last chunk has been taken (or the response is dropped).
+/// Response bytes that own the request's admission permit.
+struct Admitted {
+    bytes: Vec<u8>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for Admitted {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+/// A response body sent in bounded chunks. Every chunk is a view of one
+/// allocation that owns the admission permit, so the slot frees only when
+/// the transport has dropped the last chunk (written or abandoned), not when
+/// the body stream ends.
 fn admitted_body(body: Vec<u8>, permit: OwnedSemaphorePermit) -> Body {
     const CHUNK: usize = 256 * 1024;
-    let chunks = futures_util::stream::unfold(
-        (Bytes::from(body), Some(permit)),
-        |(mut rest, permit)| async move {
-            if rest.is_empty() {
-                drop(permit);
-                return None;
-            }
-            let chunk = rest.split_to(rest.len().min(CHUNK));
-            Some((Ok::<_, std::convert::Infallible>(chunk), (rest, permit)))
-        },
-    );
+    let whole = Bytes::from_owner(Admitted {
+        bytes: body,
+        _permit: permit,
+    });
+    let chunks = futures_util::stream::unfold(whole, |mut rest| async move {
+        if rest.is_empty() {
+            return None;
+        }
+        let chunk = rest.split_to(rest.len().min(CHUNK));
+        Some((Ok::<_, std::convert::Infallible>(chunk), rest))
+    });
     Body::from_stream(chunks)
 }
 
@@ -1313,16 +1341,18 @@ async fn handle_parse(
     let mut guard = CancelOnDrop(Some(handle.cancellation_handle()));
     // The job owns the upload until its terminal report; the temporary
     // directory is removed only after that, even if the client disconnects.
-    let report = tokio::task::spawn_blocking(move || {
+    // The admission permit travels with it, so a cancelled request keeps its
+    // slot until its worker job and spool are gone.
+    let waited = tokio::task::spawn_blocking(move || {
         let report = handle.wait();
         drop(upload);
-        report
+        (report, permit)
     })
     .await;
     // The job reached a terminal state; nothing is left to cancel.
     guard.0 = None;
-    let mut report = match report {
-        Ok(Ok(report)) => report,
+    let (mut report, permit) = match waited {
+        Ok((Ok(report), permit)) => (report, permit),
         _ => {
             return Err((
                 Failure::new(
@@ -1374,9 +1404,11 @@ async fn render(
         .map(|i| i.page_count);
     let status = if partial { "partial" } else { "complete" };
     let id = request_id.to_owned();
+    // Encoding owns the permit while it owns the result, and hands it on to
+    // the response bytes.
     let encoded = tokio::task::spawn_blocking(move || {
         let info = ServerInfo::new(&id, started, Some(&report));
-        match output {
+        let body = match output {
             Output::Json => serde_json::to_vec(&ParseBody {
                 result: &conversion.result,
                 server: &info,
@@ -1386,7 +1418,8 @@ async fn render(
                 conversion.markdown.into_bytes(),
                 "text/markdown; charset=utf-8",
             )),
-        }
+        };
+        body.map(|(body, content_type)| (admitted_body(body, permit), content_type))
     })
     .await;
     let outcome = |http| Outcome {
@@ -1397,7 +1430,7 @@ async fn render(
     };
     match encoded {
         Ok(Ok((body, content_type))) => {
-            let mut response = (StatusCode::OK, admitted_body(body, permit)).into_response();
+            let mut response = (StatusCode::OK, body).into_response();
             let headers = response.headers_mut();
             headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
             headers.insert(

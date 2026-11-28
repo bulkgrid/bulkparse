@@ -100,10 +100,10 @@ Errors return `{"code": "...", "message": "...", "server": {...}}`:
 | `BULKPARSE_MAX_JOBS_PER_WORKER` | `500` | Recycle a worker process after this many jobs |
 | `BULKPARSE_RETRY_AFTER_SECS` | `5` | `Retry-After` on `503` |
 | `BULKPARSE_WRITE_TIMEOUT_SECS` | `30` | Close a connection whose response write makes no progress for this long |
-| `BULKPARSE_TMPDIR` | system temp (`/tmp` in the image) | Upload spool. Needs about (workers + queue) × max upload of free space |
+| `BULKPARSE_TMPDIR` | system temp (`/tmp` in the image) | Upload spool. Needs about (workers + queue) × max upload of free space. Workers stage replies over 64 KiB in their own temporary directory (`TMPDIR`), up to workers × max response; on a shared volume plan for both |
 | `BULKPARSE_WORKER_PATH` | this binary | Use a separately built `bulkparse-worker` instead |
 
-At most `workers + queue` requests are admitted at once, from the start of the upload until the response has been sent. Further requests get `503` immediately, before their upload is read. A client that stops reading its response is disconnected after `BULKPARSE_WRITE_TIMEOUT_SECS`, which releases its slot. Memory therefore scales with the worker count, not with the number of clients.
+At most `workers + queue` requests are admitted at once, from the start of the upload until the response has been sent. Further requests get `503` immediately, before their upload is read. A request keeps its slot while it is cancelled and cleaned up, and its response keeps it until the connection has written or dropped the last byte. A client that stops reading its response is disconnected after `BULKPARSE_WRITE_TIMEOUT_SECS`, which releases its slot. Memory therefore scales with workers + queue, not with the number of clients: each worker process holds its document while parsing, and each admitted request can hold one decoded result and its encoded response (up to `BULKPARSE_MAX_RESPONSE_BYTES` each) while it is answered.
 
 ## Logs
 
@@ -113,7 +113,7 @@ One JSON object per line on stdout. Each request logs `ts`, `level`, `event: "pa
 
 - Probes: liveness `GET /health`, readiness `GET /ready`.
 - On `SIGTERM` the server fails readiness, stops accepting connections, finishes in-flight requests and stops the workers. Set `terminationGracePeriodSeconds` above `BULKPARSE_DEADLINE_SECS`.
-- The image runs as UID 65532 with no shell. With `readOnlyRootFilesystem: true`, mount an `emptyDir` at `/tmp`, sized to (workers + queue) × max upload.
+- The image runs as UID 65532 with no shell. With `readOnlyRootFilesystem: true`, mount an `emptyDir` at `/tmp`, sized to (workers + queue) × max upload + workers × max response (uploads and the workers' staged replies share it).
 - Workers default to the CPU limit, so a `2` CPU limit gives 2 parallel parses.
 
 ## Scope and limits

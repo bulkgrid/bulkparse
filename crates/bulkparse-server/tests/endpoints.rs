@@ -736,3 +736,120 @@ async fn raw_upload_filenames_follow_content_disposition_syntax() {
         assert_eq!(reply.json()["document"]["format"], "csv", "{disposition}");
     }
 }
+// A cancelled request keeps its slot until its worker job and spool are gone.
+#[tokio::test]
+async fn a_cancelled_request_releases_its_slot_after_cleanup() {
+    let spool = tempfile::tempdir().unwrap();
+    let mut c = fault_config();
+    c.temp_dir = spool.path().to_path_buf();
+    let (state, app) = start(c);
+    let task = {
+        let app = app.clone();
+        tokio::spawn(
+            async move { send(&app, upload("/v1/parse?deadline_ms=5000", "hang", b"x")).await },
+        )
+    };
+    wait_for(&app, "active", 1).await;
+    task.abort();
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        // Read the spool first: the slot may only free after it is empty.
+        let files = std::fs::read_dir(spool.path()).unwrap().count();
+        if state.admitted() == 0 {
+            assert_eq!(files, 0, "slot released while the spool still existed");
+            break;
+        }
+        assert!(Instant::now() < end, "slot never released");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+/// One in-memory connection for `serve_with`.
+struct OneConnection(Option<tokio::io::DuplexStream>);
+
+impl axum::serve::Listener for OneConnection {
+    type Io = tokio::io::DuplexStream;
+    type Addr = ();
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        match self.0.take() {
+            Some(io) => (io, ()),
+            None => std::future::pending().await,
+        }
+    }
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        Ok(())
+    }
+}
+
+fn large_markdown() -> Vec<u8> {
+    let mut text = String::from("# Large\n\n");
+    while text.len() < 300_000 {
+        text.push_str("A paragraph of protocol text repeated to make a large response.\n\n");
+    }
+    text.into_bytes()
+}
+
+/// Start `serve_with` on one in-memory connection with a small buffer and
+/// send a raw request for a large Markdown response.
+async fn serve_one(
+    c: Config,
+) -> (
+    Arc<App>,
+    tokio::io::DuplexStream,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
+    use tokio::io::AsyncWriteExt;
+    let state = App::new(c).unwrap();
+    let (server_io, mut client) = tokio::io::duplex(4096);
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(bulkparse_server::serve_with(
+        state.clone(),
+        OneConnection(Some(server_io)),
+        async move {
+            let _ = stopped.await;
+        },
+    ));
+    let body = large_markdown();
+    let head = format!(
+        "POST /v1/parse?output=markdown&filename=large.md HTTP/1.1\r\nHost: test\r\n\
+         Content-Type: text/markdown\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    let writer = async {
+        client.write_all(head.as_bytes()).await.unwrap();
+        client.write_all(&body).await.unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(20), writer)
+        .await
+        .unwrap();
+    (state, client, stop, server)
+}
+
+// The slot covers the response until the transport has taken all of it,
+// not only until the body stream reaches its end.
+#[tokio::test]
+async fn the_slot_is_held_while_the_transport_still_holds_the_response() {
+    use tokio::io::AsyncReadExt;
+    let (state, mut client, _stop, _server) = serve_one(config()).await;
+    let mut prefix = [0u8; 12];
+    client.read_exact(&mut prefix).await.unwrap();
+    assert_eq!(&prefix, b"HTTP/1.1 200");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        state.admitted(),
+        1,
+        "slot released with most of the response unsent"
+    );
+    let mut rest = Vec::new();
+    let mut buf = [0u8; 65536];
+    while rest.len() < 300_000 {
+        let n = client.read(&mut buf).await.unwrap();
+        assert!(n > 0);
+        rest.extend_from_slice(&buf[..n]);
+    }
+    let end = Instant::now() + Duration::from_secs(5);
+    while state.admitted() != 0 {
+        assert!(Instant::now() < end, "slot not released after delivery");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
