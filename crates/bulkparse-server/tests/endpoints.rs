@@ -694,3 +694,18 @@ async fn a_form_deadline_cannot_extend_the_query_deadline() {
         started.elapsed()
     );
 }
+#[tokio::test]
+async fn strict_markdown_errors_count_the_parser_diagnostics() {
+    let (_, app) = start(config());
+    let reply = send(
+        &app,
+        Request::post("/v1/parse?strict=true&output=markdown")
+            .header(header::CONTENT_TYPE, "application/pdf")
+            .body(Body::from(fixture("native-and-empty.pdf")))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let message = reply.json()["message"].as_str().unwrap().to_owned();
+    assert!(!message.contains("(0 diagnostics)"), "{message}");
+}

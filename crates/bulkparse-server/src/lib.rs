@@ -1267,9 +1267,10 @@ async fn handle_parse(
             let structural = conversion.result.status == Status::Partial;
             let (partial, diagnostics) = match output {
                 Output::Json => (structural, conversion.result.diagnostics.len()),
+                // Markdown inherits the parser's losses and adds its own.
                 Output::Markdown => (
                     structural || conversion.render_diagnostics.iter().any(|d| d.content_loss),
-                    conversion.render_diagnostics.len(),
+                    conversion.result.diagnostics.len() + conversion.render_diagnostics.len(),
                 ),
             };
             if strict && partial {
