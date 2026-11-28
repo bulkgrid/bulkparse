@@ -709,3 +709,30 @@ async fn strict_markdown_errors_count_the_parser_diagnostics() {
     let message = reply.json()["message"].as_str().unwrap().to_owned();
     assert!(!message.contains("(0 diagnostics)"), "{message}");
 }
+#[tokio::test]
+async fn raw_upload_filenames_follow_content_disposition_syntax() {
+    let (_, app) = start(config());
+    for disposition in [
+        "attachment; filename=\"sample.csv\"",
+        "attachment; filename=\"sample; final.csv\"",
+        "attachment; Filename=\"sample.csv\"",
+        "attachment; filename*=UTF-8''r%C3%A9sum%C3%A9.csv",
+    ] {
+        let reply = send(
+            &app,
+            Request::post("/v1/parse")
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .header(header::CONTENT_DISPOSITION, disposition)
+                .body(Body::from("a,b\n1,2\n3,4\n"))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::OK,
+            "{disposition}: {}",
+            String::from_utf8_lossy(&reply.body)
+        );
+        assert_eq!(reply.json()["document"]["format"], "csv", "{disposition}");
+    }
+}

@@ -800,6 +800,78 @@ fn safe_filename(name: &str) -> Option<String> {
 /// Longest spooled file name, in bytes.
 const MAX_NAME_BYTES: usize = 120;
 
+/// The filename in a Content-Disposition value: `filename*` (RFC 5987,
+/// UTF-8 or ISO-8859-1) if present, else `filename`, quoted or not.
+/// Parameter names are case-insensitive and quoted values may contain `;`.
+fn disposition_filename(value: &str) -> Option<String> {
+    let mut params = Vec::new();
+    let (mut current, mut quoted, mut escaped) = (String::new(), false, false);
+    for c in value.chars() {
+        match c {
+            _ if escaped => {
+                current.push(c);
+                escaped = false;
+            }
+            '\\' if quoted => {
+                current.push(c);
+                escaped = true;
+            }
+            '"' => {
+                quoted = !quoted;
+                current.push(c);
+            }
+            ';' if !quoted => params.push(std::mem::take(&mut current)),
+            _ => current.push(c),
+        }
+    }
+    params.push(current);
+    let find = |name: &str| {
+        params.iter().skip(1).find_map(|p| {
+            let (key, value) = p.split_once('=')?;
+            key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+        })
+    };
+    if let Some(extended) = find("filename*") {
+        let mut parts = extended.splitn(3, '\'');
+        let (charset, _language, encoded) = (parts.next()?, parts.next()?, parts.next()?);
+        let mut bytes = Vec::new();
+        let raw = encoded.as_bytes();
+        let mut i = 0;
+        while i < raw.len() {
+            if raw[i] == b'%' && i + 2 < raw.len() {
+                let hex = std::str::from_utf8(&raw[i + 1..i + 3]).ok()?;
+                bytes.push(u8::from_str_radix(hex, 16).ok()?);
+                i += 3;
+            } else {
+                bytes.push(raw[i]);
+                i += 1;
+            }
+        }
+        let decoded = if charset.eq_ignore_ascii_case("utf-8") {
+            String::from_utf8(bytes).ok()
+        } else if charset.eq_ignore_ascii_case("iso-8859-1") {
+            Some(bytes.into_iter().map(char::from).collect())
+        } else {
+            None
+        };
+        if decoded.is_some() {
+            return decoded;
+        }
+    }
+    let plain = find("filename")?;
+    match plain.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+        Some(inner) => {
+            let mut out = String::new();
+            let mut chars = inner.chars();
+            while let Some(c) = chars.next() {
+                out.push(if c == '\\' { chars.next()? } else { c });
+            }
+            Some(out)
+        }
+        None => Some(plain.to_owned()),
+    }
+}
+
 fn filename_for_type(content_type: Option<&str>) -> &'static str {
     let mime = content_type
         .and_then(|v| v.split(';').next())
@@ -1016,8 +1088,8 @@ async fn receive(app: &App, request: Request, params: &mut Params) -> Result<Upl
             headers
                 .get(header::CONTENT_DISPOSITION)
                 .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.split("filename=").nth(1))
-                .map(|v| v.split(';').next().unwrap_or(v).trim().trim_matches('"'))
+                .and_then(disposition_filename)
+                .as_deref()
                 .and_then(safe_filename)
         })
         .unwrap_or_else(|| filename_for_type(content_type.as_deref()).to_owned());
@@ -1406,6 +1478,43 @@ fn timestamp() -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn content_disposition_filenames_are_parsed_by_syntax() {
+        use super::disposition_filename as name;
+        assert_eq!(
+            name("attachment; filename=\"a; b.csv\"").as_deref(),
+            Some("a; b.csv")
+        );
+        assert_eq!(
+            name("attachment; FILENAME=plain.csv").as_deref(),
+            Some("plain.csv")
+        );
+        assert_eq!(
+            name("attachment; filename=\"q\\\"x.csv\"").as_deref(),
+            Some("q\"x.csv")
+        );
+        assert_eq!(
+            name("attachment; filename=\"fallback.csv\"; filename*=UTF-8''r%C3%A9sum%C3%A9.csv")
+                .as_deref(),
+            Some("résumé.csv")
+        );
+        assert_eq!(
+            name("attachment; filename*=iso-8859-1''caf%E9.csv").as_deref(),
+            Some("café.csv")
+        );
+        // A truncated escape stays literal; an unknown charset falls back to
+        // `filename`.
+        assert_eq!(
+            name("attachment; filename*=UTF-8''bad%E").as_deref(),
+            Some("bad%E")
+        );
+        assert_eq!(
+            name("attachment; filename*=koi8-r''x.csv; filename=y.csv").as_deref(),
+            Some("y.csv")
+        );
+        assert_eq!(name("inline").as_deref(), None);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn spooled_uploads_are_private_to_the_server_user() {
