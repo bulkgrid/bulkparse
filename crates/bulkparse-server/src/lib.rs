@@ -176,6 +176,12 @@ impl App {
         &self.config
     }
 
+    /// Requests holding an admission slot: uploading, queued, parsing or
+    /// sending their response.
+    pub fn admitted(&self) -> usize {
+        (self.config.workers + self.config.queue).saturating_sub(self.admission.available_permits())
+    }
+
     pub fn is_ready(&self) -> bool {
         self.ready.load(Ordering::Acquire)
     }
@@ -437,7 +443,8 @@ async fn ready(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     let metrics = app.pool.metrics();
     let reason = if !app.is_ready() {
         Some("warming_up")
-    } else if metrics.queued >= app.config.queue {
+    } else if app.admission.available_permits() == 0 || metrics.queued >= app.config.queue {
+        // Uploads in progress hold admission slots as well as queued jobs.
         Some("queue_full")
     } else {
         None
@@ -461,6 +468,7 @@ async fn metrics(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     let m = app.pool.metrics();
     let body = serde_json::json!({
         "accepted": m.accepted,
+        "admitted": app.admitted(),
         "rejected_busy": app.rejected_busy.load(Ordering::Relaxed) + m.rejected_full,
         "queued": m.queued,
         "active": m.active, "peak_queued": m.peak_queued, "peak_active": m.peak_active,
@@ -921,17 +929,35 @@ async fn handle_parse(
         .clone()
         .try_acquire_owned()
         .map_err(|_| (busy(), None))?;
-    let upload = receive(app, request, &mut params)
-        .await
-        .map_err(|f| (f, None))?;
+    // One budget covers upload, queueing and parsing. A multipart
+    // `deadline_ms` can only shorten it, so the query deadline bounds the
+    // upload and the remainder goes to the pool.
+    let upload = tokio::time::timeout(
+        params.deadline(&app.config),
+        receive(app, request, &mut params),
+    )
+    .await
+    .map_err(|_| {
+        (
+            Failure::new(
+                StatusCode::REQUEST_TIMEOUT,
+                "upload_timeout",
+                "the upload did not finish within the request deadline",
+            ),
+            None,
+        )
+    })?
+    .map_err(|f| (f, None))?;
+    let remaining = params
+        .deadline(&app.config)
+        .checked_sub(started.elapsed())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| (job_failure(Some(&JobError::DeadlineExceeded)), None))?;
     *filename_out = Some(upload.filename.clone());
     *bytes_out = Some(upload.bytes);
     let options = params.options(&app.config);
     let output = params.output.unwrap_or(Output::Json);
-    let handle = match app
-        .pool
-        .try_submit(&upload.path, options, params.deadline(&app.config))
-    {
+    let handle = match app.pool.try_submit(&upload.path, options, remaining) {
         Ok(handle) => handle,
         Err(SubmitError::QueueFull) => return Err((busy(), None)),
         Err(SubmitError::Closed) => {

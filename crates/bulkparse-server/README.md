@@ -38,8 +38,8 @@ curl -s -F file=@protocol.pdf -F output=markdown localhost:5003/v1/parse
 | Method and path | Purpose |
 | --- | --- |
 | `GET /health` | Liveness: `200` while the process is serving. |
-| `GET /ready` | Readiness: `200` once a worker has completed a start-up parse and while the queue has room, otherwise `503` with `reason` (`warming_up`, `queue_full`). |
-| `GET /metrics` | JSON counters: accepted, rejected_busy, queued, active, peaks, complete/partial/failed, deadline_exceeded, worker_failures, worker_starts, worker_pids. |
+| `GET /ready` | Readiness: `200` once a worker has completed a start-up parse and while an admission slot is free, otherwise `503` with `reason` (`warming_up`, `queue_full`). Uploads in progress hold slots too. |
+| `GET /metrics` | JSON counters: accepted, admitted (requests holding a slot), rejected_busy, queued, active, peaks, complete/partial/failed, deadline_exceeded, worker_failures, worker_starts, worker_pids. |
 | `POST /v1/parse` | Parse one document. |
 
 ### `POST /v1/parse`
@@ -82,7 +82,8 @@ Errors return `{"code": "...", "message": "...", "server": {...}}`:
 | 415 | `unsupported_format` | Format not supported or not detectable |
 | 422 | `malformed`, `encrypted`, `incomplete`, `resource_limit` | Document cannot be parsed within its limits |
 | 503 | `queue_full` (with `Retry-After`), `shutting_down` | All workers busy and queue full; server stopping |
-| 504 | `deadline_exceeded` | Queue time plus parse time passed the deadline; the worker is stopped and replaced |
+| 408 | `upload_timeout` | The upload did not finish within the request deadline |
+| 504 | `deadline_exceeded` | Upload, queue and parse time passed the deadline; the worker is stopped and replaced |
 | 500 | `worker_failed`, `internal` | A worker crashed (it is replaced automatically) or an unexpected server error |
 
 ## Configuration
@@ -93,7 +94,7 @@ Errors return `{"code": "...", "message": "...", "server": {...}}`:
 | `BULKPARSE_PORT` | `5003` | Bind port |
 | `BULKPARSE_WORKERS` | available CPUs (cgroup-aware) | Parser worker processes, at most 256 |
 | `BULKPARSE_QUEUE` | `16` | Waiting requests beyond the active ones; more get `503` |
-| `BULKPARSE_DEADLINE_SECS` | `120` | Per-request deadline, queue time included |
+| `BULKPARSE_DEADLINE_SECS` | `120` | Per-request deadline covering upload, queue and parse time |
 | `BULKPARSE_MAX_UPLOAD_BYTES` | `52428800` (50 MiB) | Maximum document size |
 | `BULKPARSE_MAX_RESPONSE_BYTES` | `268435456` (256 MiB) | Maximum serialized result from a worker |
 | `BULKPARSE_MAX_JOBS_PER_WORKER` | `500` | Recycle a worker process after this many jobs |

@@ -400,3 +400,69 @@ async fn multipart_uploads_above_two_megabytes_are_accepted() {
         String::from_utf8_lossy(&reply.body[..200.min(reply.body.len())])
     );
 }
+
+/// A body that sends one chunk and then never finishes.
+fn stalled_body() -> Body {
+    use futures_util::StreamExt;
+    let first = futures_util::stream::iter([Ok::<_, std::io::Error>(b"# Slow".to_vec())]);
+    Body::from_stream(first.chain(futures_util::stream::pending()))
+}
+
+fn stalled(uri: &str) -> Request<Body> {
+    Request::post(uri)
+        .header(header::CONTENT_TYPE, "text/markdown")
+        .body(stalled_body())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_stalled_upload_times_out_and_frees_its_slot() {
+    let spool = tempfile::tempdir().unwrap();
+    let mut c = config();
+    c.deadline = Duration::from_millis(800);
+    c.temp_dir = spool.path().to_path_buf();
+    let (_, app) = start(c);
+    let started = Instant::now();
+    let reply = send(&app, stalled("/v1/parse")).await;
+    assert_eq!(reply.status, StatusCode::REQUEST_TIMEOUT);
+    assert_eq!(reply.json()["code"], "upload_timeout");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_versioned(&reply);
+    // The slot and the spooled bytes are released.
+    assert_eq!(std::fs::read_dir(spool.path()).unwrap().count(), 0);
+    let reply = send(&app, upload("/v1/parse", "next.md", b"# Next")).await;
+    assert_eq!(reply.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn the_deadline_includes_upload_time() {
+    let (_, app) = start(config());
+    // A body slower than the request's own deadline never reaches a worker.
+    let reply = send(&app, stalled("/v1/parse?deadline_ms=300")).await;
+    assert_eq!(reply.status, StatusCode::REQUEST_TIMEOUT);
+    assert_eq!(get(&app, "/metrics").await.json()["accepted"], 0);
+}
+
+#[tokio::test]
+async fn readiness_fails_while_uploads_fill_every_slot() {
+    let mut c = config();
+    c.queue = 1;
+    c.deadline = Duration::from_secs(3);
+    let (_, app) = start(c);
+    let pending: Vec<_> = (0..2)
+        .map(|_| {
+            let app = app.clone();
+            tokio::spawn(async move { send(&app, stalled("/v1/parse")).await })
+        })
+        .collect();
+    wait_for(&app, "admitted", 2).await;
+    let ready = get(&app, "/ready").await;
+    assert_eq!(ready.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(ready.json()["reason"], "queue_full");
+    let reply = send(&app, upload("/v1/parse", "hello.md", b"# Hi")).await;
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+    for task in pending {
+        assert_eq!(task.await.unwrap().status, StatusCode::REQUEST_TIMEOUT);
+    }
+    assert_eq!(get(&app, "/ready").await.status, StatusCode::OK);
+}
