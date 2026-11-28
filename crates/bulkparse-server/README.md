@@ -119,6 +119,6 @@ One JSON object per line on stdout. Each request logs `ts`, `level`, `event: "pa
 
 ## Scope and limits
 
-- **OCR is not available in this server.** Enabling it later is more than a build flag. The worker would need to construct the native OCR provider (`bulkparse-ocr-native`, as the CLI's `ocr` feature does) and pass it to the parser, and the image would need the ONNX Runtime library and model files. Both clinical PDFs have native text.
+- **OCR is not available in this server.** Enabling it later is more than a build flag. The worker would need to construct the native OCR provider (`bulkparse-ocr-native`, as the CLI's `ocr` feature does) and pass it to the parser, and the image would need the ONNX Runtime library and model files.
 - **No authentication or TLS.** Run it inside the cluster network, behind your ingress or mesh policy.
 - **Page ranges are not supported** by the parser. Use `max_pages` to bound the work.
