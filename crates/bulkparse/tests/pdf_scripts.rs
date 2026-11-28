@@ -1,0 +1,161 @@
+#![cfg(feature = "pdf")]
+//! Superscripts and subscripts: footnote markers, ordinals and chemical
+//! subscripts stay with the glyph they belong to, in reading order, instead of
+//! becoming a separate line printed before the text (`15⁷ ± 2` was read as
+//! "7 / 15 / ± 2" in a protocol's schedule of activities).
+use bulkparse::{BlockContent, Inline, Parser};
+use lopdf::{dictionary, Document, Object, Stream};
+
+/// One Courier page from text runs placed as (size, x, y, text).
+fn page(runs: &[(f64, f64, f64, &str)]) -> Vec<u8> {
+    let mut content = String::new();
+    for (size, x, y, text) in runs {
+        content.push_str(&format!("BT /F1 {size} Tf {x} {y} Td ({text}) Tj ET\n"));
+    }
+    let mut doc = Document::with_version("1.5");
+    let font =
+        doc.add_object(dictionary! {"Type"=>"Font","Subtype"=>"Type1","BaseFont"=>"Courier"});
+    let pages = doc.new_object_id();
+    let stream = doc.add_object(Stream::new(dictionary! {}, content.into_bytes()));
+    let page = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Resources" => dictionary! {"Font"=>dictionary!{"F1"=>font}},
+        "Contents" => stream,
+    });
+    doc.objects.insert(
+        pages,
+        Object::Dictionary(dictionary! {"Type"=>"Pages","Count"=>1,"Kids"=>vec![page.into()]}),
+    );
+    let catalog = doc.add_object(dictionary! {"Type"=>"Catalog","Pages"=>pages});
+    doc.trailer.set("Root", catalog);
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+    bytes
+}
+
+fn text(runs: &[(f64, f64, f64, &str)]) -> String {
+    let result = Parser::default()
+        .parse_bytes(&page(runs), Some("x.pdf"))
+        .unwrap();
+    result
+        .document
+        .blocks
+        .iter()
+        .filter_map(|b| match &b.content {
+            BlockContent::Paragraph { inlines } | BlockContent::Heading { inlines, .. } => Some(
+                inlines
+                    .iter()
+                    .map(|i| match i {
+                        Inline::Text { text } => text.as_str(),
+                        _ => "",
+                    })
+                    .collect::<String>(),
+            ),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+// Courier advances 0.6 em, so a 10 pt word of n characters ends at x + 6n.
+
+#[test]
+fn a_footnote_marker_follows_its_word() {
+    let t = text(&[
+        (10., 72., 700., "The dose was given daily"),
+        (6., 216.5, 704., "1"),
+        (10., 226., 700., "and stopped."),
+    ]);
+    assert!(t.contains("daily¹ and stopped."), "{t}");
+}
+
+#[test]
+fn a_footnote_definition_keeps_its_marker_in_front() {
+    let t = text(&[
+        (6., 72., 604., "1"),
+        (10., 76., 600., "Refer to Section 8.1."),
+    ]);
+    assert_eq!(t, "¹Refer to Section 8.1.");
+}
+
+#[test]
+fn a_marker_on_a_day_window_is_not_read_as_a_day() {
+    let t = text(&[
+        (10., 72., 500., "15"),
+        (6., 84.5, 504., "7"),
+        (10., 72., 488., "+/- 2"),
+    ]);
+    assert!(t.starts_with("15⁷"), "{t}");
+    assert!(!t.starts_with('7'), "{t}");
+}
+
+#[test]
+fn a_subscript_stays_in_its_word() {
+    let t = text(&[
+        (10., 72., 400., "SpO"),
+        (6., 90.3, 398., "2"),
+        (10., 99., 400., "on room air"),
+    ]);
+    assert!(t.contains("SpO₂ on room air"), "{t}");
+}
+
+#[test]
+fn a_raised_ordinal_suffix_stays_plain() {
+    let t = text(&[
+        (10., 72., 300., "1"),
+        (6., 78.3, 304., "st"),
+        (10., 90., 300., "visit"),
+    ]);
+    assert!(t.contains("1st visit"), "{t}");
+}
+
+#[test]
+fn a_letter_marker_becomes_a_modifier_letter() {
+    let t = text(&[(10., 72., 250., "Follow-Up Period"), (6., 168.3, 254., "b")]);
+    assert_eq!(t, "Follow-Up Periodᵇ");
+}
+
+#[test]
+fn small_text_on_its_own_line_is_not_a_superscript() {
+    // A page number set one line above the end of a body line.
+    let t = text(&[
+        (10., 72., 200., "Body text ends here."),
+        (7., 192.5, 210., "17"),
+    ]);
+    assert!(!t.contains('¹') && !t.contains("here.17"), "{t}");
+    assert!(t.contains("17"), "{t}");
+}
+
+#[test]
+fn a_long_small_run_is_not_a_superscript() {
+    // A small caption set just above and after a line is text, not a marker.
+    let t = text(&[
+        (10., 72., 150., "Table 3 shows totals"),
+        (6., 192.5, 154., "Source: internal data"),
+    ]);
+    assert!(t.contains("Source: internal data"), "{t}");
+    assert!(!t.contains("ˢ") && !t.contains("totalsSource"), "{t}");
+}
+
+#[test]
+fn a_raised_glyph_far_from_any_word_is_not_a_superscript() {
+    let t = text(&[(10., 72., 100., "Total"), (6., 160., 104., "3")]);
+    assert!(!t.contains('³'), "{t}");
+}
+
+#[test]
+fn a_marker_without_full_unicode_forms_stays_plain_in_place() {
+    // No superscript capital letters exist: the marker stays plain text,
+    // but follows its word instead of preceding it.
+    let t = text(&[
+        (10., 72., 600., "Enrolled"),
+        (6., 120.3, 604., "AB"),
+        (10., 132., 600., "patients"),
+    ]);
+    assert!(t.contains("EnrolledAB patients"), "{t}");
+    // A lowercase subscript word converts whole.
+    let t = text(&[(10., 72., 500., "P"), (6., 78.3, 498., "out")]);
+    assert_eq!(t, "Pₒᵤₜ");
+}

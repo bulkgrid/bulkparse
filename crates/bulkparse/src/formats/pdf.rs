@@ -11,6 +11,7 @@ mod layout;
 mod positioned;
 mod prose_table;
 mod rules;
+mod scripts;
 mod sparse;
 mod standard_fonts;
 mod tables;
@@ -97,6 +98,7 @@ fn page_blocks(
             true,
         );
     }
+    scripts::attach(&mut page.glyphs);
     let (tables, used) = tables::extract(&page.glyphs, page.rules, ctx)?;
     let glyphs = page
         .glyphs

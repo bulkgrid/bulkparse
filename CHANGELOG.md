@@ -7,6 +7,7 @@
 - PDF: decode fonts whose dictionary omits the required `/Type /Font` entry instead of dropping their text. One public protocol lost 98% of its text to this.
 - PDF: join a hyphenated line break only when the continuation is the physical next line: same type size, below, and horizontally overlapping. Superscripts and neighbouring-column fragments read between the two lines are no longer glued onto the word (`high-2`, `27-Prior`).
 - PDF: keep an outline number with its title when a tab stop separates them (`4.` ⇥ `STUDY DESIGN` → heading `4. STUDY DESIGN`).
+- PDF: keep superscripts and subscripts with the word they belong to. Footnote markers, ordinal suffixes and chemical subscripts were read as a separate line before their word, so a schedule-of-activities window `15⁷ ± 2` read as "7 15 ± 2" and `X⁴` as "4 X". A short run of small raised or lowered glyphs directly beside a word now joins that word and becomes the Unicode superscript or subscript form (`15⁷`, `X²,³`, `cm²`, `SpO₂`, `Periodᵇ`) when every letter and digit has one; otherwise it stays plain in place. Ordinal suffixes stay plain (`1st`).
 - PDF: mark running page headers and footers with a new optional block field `furniture` (`page_header` / `page_footer`), detected from text repeated at the top or bottom page edge on at least three pages. Markdown still renders them but never joins them with body text across pages. Rust code that builds `Block` with a struct literal must add `furniture: None`.
 
 ## 0.1.4 — 2026-11-22
