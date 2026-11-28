@@ -1,0 +1,628 @@
+//! Tables laid out only by whitespace, without rules or numeric columns that
+//! the earlier detectors need: clinical table shells (`xx (xx%)`, `0.xxx`),
+//! summary listings and small scored scales. Runs last, on glyphs every other
+//! detector left unclaimed, so ruled tables keep priority.
+//!
+//! Evidence required: at least three aligned data rows (four without a
+//! header) with values in two or more columns right of the row labels. Column
+//! headings stacked above the columns are folded into header rows; a heading
+//! spanning several columns becomes its own header row with column spans.
+use super::{
+    layout,
+    positioned::Glyph,
+    tables::{chunks, lines, numeric, Cell, Table},
+};
+use crate::{Context, Error};
+
+/// Glyphs on one baseline separated from their neighbours by a column gap.
+struct Fragment {
+    ids: Vec<usize>,
+    left: f64,
+    right: f64,
+    text: String,
+    value: bool,
+    words: usize,
+}
+
+struct Row {
+    ids: Vec<usize>,
+    y: f64,
+    em: f64,
+    parts: Vec<Fragment>,
+}
+impl Row {
+    fn values(&self) -> usize {
+        self.parts.iter().skip(1).filter(|p| p.value).count()
+    }
+    fn prose(&self, words: usize) -> bool {
+        self.parts.iter().any(|p| !p.value && p.words > words)
+    }
+    /// Labels followed by values in at least two columns.
+    fn data(&self) -> bool {
+        self.parts.len() >= 3 && self.values() >= 2 && !self.prose(BODY_WORDS)
+    }
+    /// A row with some values, such as a first row that only has a label and
+    /// a baseline value.
+    fn valued(&self) -> bool {
+        self.parts.len() >= 2 && self.parts.iter().any(|p| p.value) && !self.prose(BODY_WORDS)
+    }
+    fn label(&self) -> bool {
+        self.parts.len() <= 2 && !self.parts.iter().any(|p| p.value) && !self.prose(LABEL_WORDS)
+    }
+}
+
+const BODY_WORDS: usize = 8;
+const LABEL_WORDS: usize = 10;
+const HEADER_WORDS: usize = 6;
+const HEADER_LINES: usize = 5;
+/// Largest baseline step inside a table body (a blank line between groups).
+const ROW_GAP: f64 = 4.;
+/// Largest baseline step between stacked heading lines.
+const HEADER_GAP: f64 = 1.6;
+/// Largest baseline step for a wrapped row label.
+const WRAP_GAP: f64 = 1.45;
+
+/// Values as they appear in tables and table shells: numbers and measurements,
+/// placeholders (`xx`, `0.xxx`, `xx (xx%)`, `x.xx (x.xxx)`), bounds such as
+/// `<.0001`, and not-estimable codes.
+pub(super) fn value(text: &str) -> bool {
+    let text = text.trim();
+    let bare = text
+        .trim_start_matches(['<', '>', '≤', '≥', '='])
+        .trim_start();
+    if bare.is_empty() {
+        return false;
+    }
+    // Ranges and intervals are also written with semicolons: (1.2; 3.4).
+    numeric(&bare.replace(';', ","))
+        || ["NE", "NA", "NC", "ND", "N/A"].contains(&bare)
+        || (bare.contains(['x', 'X'])
+            && bare
+                .chars()
+                .all(|c| c.is_ascii_digit() || "xX.,;()%-−+± :/[]".contains(c)))
+}
+
+fn fragment(glyphs: &[Glyph], ids: Vec<usize>) -> Fragment {
+    let mut text = String::new();
+    let mut words = 1;
+    for (n, &i) in ids.iter().enumerate() {
+        let g = &glyphs[i];
+        if n > 0 {
+            let previous = &glyphs[ids[n - 1]];
+            if g.x - previous.end > g.em.min(previous.em) * 0.15 {
+                text.push(' ');
+                words += 1;
+            }
+        }
+        text.push_str(&g.text);
+    }
+    Fragment {
+        left: glyphs[ids[0]].x,
+        right: ids.iter().map(|&i| glyphs[i].end).fold(f64::MIN, f64::max),
+        value: value(&text),
+        text,
+        words,
+        ids,
+    }
+}
+
+struct Columns {
+    /// Ink extent of each column over the data rows.
+    spans: Vec<(f64, f64)>,
+}
+impl Columns {
+    /// Columns sharing a whitespace channel in every data row.
+    fn new(rows: &[&Row], em: f64) -> Self {
+        let mut intervals: Vec<_> = rows
+            .iter()
+            .flat_map(|r| r.parts.iter().map(|p| (p.left, p.right)))
+            .collect();
+        intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut spans: Vec<(f64, f64)> = Vec::new();
+        for (left, right) in intervals {
+            match spans.last_mut() {
+                Some(last) if left <= last.1 + em * 0.3 => last.1 = last.1.max(right),
+                _ => spans.push((left, right)),
+            }
+        }
+        Self { spans }
+    }
+    fn overlap(&self, c: usize, f: &Fragment) -> f64 {
+        (f.right.min(self.spans[c].1) - f.left.max(self.spans[c].0)).max(0.)
+    }
+    /// Column of a body fragment: the first it overlaps, else the nearest.
+    fn of(&self, f: &Fragment) -> usize {
+        (0..self.spans.len())
+            .find(|&c| self.overlap(c, f) > 0.)
+            .unwrap_or_else(|| self.nearest(f).0)
+    }
+    fn nearest(&self, f: &Fragment) -> (usize, f64) {
+        (0..self.spans.len())
+            .map(|c| {
+                let (l, r) = self.spans[c];
+                (c, (l - f.right).max(f.left - r).max(0.))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap()
+    }
+    /// A heading over a group of columns is centred on the group but can be
+    /// narrower than it ("Placebo" over "n (%)" and "Events"). Widen a
+    /// heading's range by a free neighbouring column (never the label column)
+    /// while that centres it better by more than half an em. A heading over
+    /// the middle half of one column's values stays with it, and headings over one
+    /// column each claim their neighbours, so those never widen.
+    fn centre(&self, parts: &[Fragment], ranges: &mut [(usize, usize)], em: f64) {
+        let centre = |(a, b): (usize, usize)| (self.spans[a].0 + self.spans[b].1) / 2.;
+        for k in 0..parts.len() {
+            let middle = (parts[k].left + parts[k].right) / 2.;
+            loop {
+                let (a, b) = ranges[k];
+                // Centred over a column's own values: that column's heading.
+                let (left, right) = (self.spans[a].0, self.spans[b].1);
+                let quarter = (right - left) / 4.;
+                if a == b && left + quarter <= middle && middle <= right - quarter {
+                    break;
+                }
+                let free = |c: usize| {
+                    c > 0
+                        && c < self.spans.len()
+                        && ranges
+                            .iter()
+                            .enumerate()
+                            .all(|(j, &(x, y))| j == k || c < x || c > y)
+                };
+                let wider = [(a.wrapping_sub(1), b), (a, b + 1)]
+                    .into_iter()
+                    .filter(|&(x, y)| free(if x < a { x } else { y }))
+                    .min_by(|&p, &q| {
+                        (centre(p) - middle)
+                            .abs()
+                            .total_cmp(&(centre(q) - middle).abs())
+                    });
+                match wider {
+                    Some(w)
+                        if (centre(w) - middle).abs() + em * 0.5
+                            < (centre((a, b)) - middle).abs() =>
+                    {
+                        ranges[k] = w
+                    }
+                    _ => break,
+                }
+            }
+        }
+        // A heading wider than the one column it is centred on, beside
+        // headings spanning several columns, spans as many as they do
+        // ("Safety Population [1]" beside "Completers at Week 24").
+        for k in 0..parts.len() {
+            let (a, b) = ranges[k];
+            let width = ranges
+                .iter()
+                .enumerate()
+                .filter(|&(j, _)| j != k)
+                .map(|(_, &(x, y))| y - x + 1)
+                .max()
+                .unwrap_or(1);
+            if a != b
+                || width < 2
+                || parts[k].right - parts[k].left <= self.spans[a].1 - self.spans[a].0
+            {
+                continue;
+            }
+            let middle = (parts[k].left + parts[k].right) / 2.;
+            let free = |c: usize| {
+                c == a
+                    || (c > 0
+                        && ranges
+                            .iter()
+                            .enumerate()
+                            .all(|(j, &(x, y))| j == k || c < x || c > y))
+            };
+            let group = (0..width)
+                .filter_map(|shift| {
+                    let first = a.checked_sub(shift)?;
+                    let last = first + width - 1;
+                    (last < self.spans.len() && (first..=last).all(free)).then_some((first, last))
+                })
+                .min_by(|&p, &q| {
+                    (centre(p) - middle)
+                        .abs()
+                        .total_cmp(&(centre(q) - middle).abs())
+                });
+            if let Some(g) = group {
+                let pitch = (self.spans[g.1].1 - self.spans[g.0].0) / width as f64;
+                if (centre(g) - middle).abs() <= pitch / 2. {
+                    ranges[k] = g;
+                }
+            }
+        }
+    }
+    /// Columns a heading covers: those it overlaps for at least half of their
+    /// width, and always the one it overlaps most. `None` if it is not over
+    /// any column.
+    fn covered(&self, f: &Fragment, em: f64) -> Option<(usize, usize)> {
+        let best = (0..self.spans.len())
+            .map(|c| (c, self.overlap(c, f)))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .filter(|&(_, o)| o > 0.)
+            .map(|(c, _)| c)
+            .or_else(|| {
+                let (c, distance) = self.nearest(f);
+                (distance <= em).then_some(c)
+            })?;
+        let mut first = best;
+        let mut last = best;
+        for c in 0..self.spans.len() {
+            let width = (self.spans[c].1 - self.spans[c].0).max(em * 0.5);
+            if self.overlap(c, f) >= width * 0.5 {
+                first = first.min(c);
+                last = last.max(c);
+            }
+        }
+        Some((first, last))
+    }
+}
+
+pub(super) fn extract(
+    glyphs: &[Glyph],
+    used: &mut [bool],
+    ctx: &mut Context<'_>,
+) -> Result<Vec<Table>, Error> {
+    let ids: Vec<_> = glyphs
+        .iter()
+        .enumerate()
+        .filter(|(i, g)| !used[*i] && g.rotation == 0 && !g.text.trim().is_empty())
+        .map(|(i, _)| i)
+        .collect();
+    let mut rows = Vec::new();
+    for line in lines(glyphs, &ids) {
+        ctx.node()?;
+        let parts = chunks(glyphs, &line)
+            .into_iter()
+            .map(|part| fragment(glyphs, part))
+            .collect();
+        rows.push(Row {
+            y: glyphs[line[0]].y,
+            em: line.iter().map(|&i| glyphs[i].em).fold(0., f64::max),
+            ids: line,
+            parts,
+        });
+    }
+    let mut taken = vec![false; rows.len()];
+    let mut tables = Vec::new();
+    let mut seed = 0;
+    while seed < rows.len() {
+        ctx.node()?;
+        if taken[seed] || !rows[seed].data() {
+            seed += 1;
+            continue;
+        }
+        match region(glyphs, &rows, &taken, seed, ctx)? {
+            Some((table, members)) => {
+                let last = *members.iter().max().unwrap();
+                for r in members {
+                    taken[r] = true;
+                    for &i in &rows[r].ids {
+                        used[i] = true;
+                    }
+                }
+                tables.push(table);
+                seed = last + 1;
+            }
+            None => seed += 1,
+        }
+    }
+    Ok(tables)
+}
+
+/// The table grown from a data row, and the rows it claims.
+fn region(
+    glyphs: &[Glyph],
+    rows: &[Row],
+    taken: &[bool],
+    seed: usize,
+    ctx: &mut Context<'_>,
+) -> Result<Option<(Table, Vec<usize>)>, Error> {
+    let em = rows[seed].em;
+    let close = |a: usize, b: usize, limit: f64| rows[a].y - rows[b].y <= em * limit;
+    // Body rows below the seed: data, partial rows and short labels, with at
+    // most a blank line between them. Labels must be followed by data.
+    let mut body = vec![seed];
+    let mut end = seed + 1;
+    while end < rows.len()
+        && !taken[end]
+        && close(*body.last().unwrap(), end, ROW_GAP)
+        && (rows[end].valued() || rows[end].label())
+    {
+        ctx.node()?;
+        body.push(end);
+        end += 1;
+    }
+    while body.last().is_some_and(|&r| !rows[r].valued()) {
+        body.pop();
+    }
+    let data: Vec<&Row> = body
+        .iter()
+        .map(|&r| &rows[r])
+        .filter(|r| r.data())
+        .collect();
+    if data.len() < 3 {
+        return Ok(None);
+    }
+    let columns = Columns::new(&data, em);
+    let ncols = columns.spans.len();
+    if ncols < 3 {
+        return Ok(None);
+    }
+    // Leading group labels sit in the label column only.
+    let mut top = seed;
+    while top > 0
+        && !taken[top - 1]
+        && close(top - 1, top, ROW_GAP)
+        && rows[top - 1].label()
+        && rows[top - 1]
+            .parts
+            .iter()
+            .all(|p| p.right < columns.spans[1].0)
+    {
+        top -= 1;
+        body.insert(0, top);
+    }
+
+    // Body cells. A row without values directly under a row's label, and not
+    // outdented from it, is that label wrapping onto a second line.
+    let mut grid: Vec<Vec<Vec<usize>>> = Vec::new();
+    let mut kinds: Vec<&Row> = Vec::new();
+    let mut collisions = 0;
+    let mut previous: Option<usize> = None;
+    for &r in &body {
+        ctx.node()?;
+        let row = &rows[r];
+        let placed: Vec<_> = row.parts.iter().map(|p| (columns.of(p), p)).collect();
+        let wraps = !row.valued()
+            && previous.is_some_and(|p| {
+                rows[p].valued()
+                    && close(p, r, WRAP_GAP)
+                    && placed.iter().all(|(c, f)| {
+                        rows[p]
+                            .parts
+                            .iter()
+                            .find(|q| columns.of(q) == *c)
+                            .is_some_and(|q| !q.value && f.left >= q.left - em * 0.5)
+                    })
+            });
+        if !wraps {
+            grid.push(vec![Vec::new(); ncols]);
+            kinds.push(row);
+        }
+        let cells = grid.last_mut().unwrap();
+        let mut seen = vec![false; ncols];
+        for (c, f) in placed {
+            if seen[c] && row.data() {
+                collisions += 1;
+            }
+            seen[c] = true;
+            cells[c].extend(&f.ids);
+        }
+        previous = Some(r);
+    }
+    // A column model that does not fit its own data rows is not a table.
+    if collisions * 5 > data.len() {
+        return Ok(None);
+    }
+    // At least two columns right of the labels hold values in most rows.
+    let mut value_columns = 0;
+    for c in 0..ncols {
+        let mut filled = 0;
+        let mut values = 0;
+        for (cells, row) in grid.iter().zip(&kinds) {
+            if cells[c].is_empty() {
+                continue;
+            }
+            filled += 1;
+            if row.parts.iter().any(|p| p.value && columns.of(p) == c) {
+                values += 1;
+            }
+        }
+        if c > 0 && filled >= 2 && values * 10 >= filled * 6 {
+            value_columns += 1;
+        }
+    }
+    if value_columns < 2 {
+        return Ok(None);
+    }
+
+    let header = headings(rows, taken, top, &columns, em, ctx)?;
+    if header.is_none() && data.len() < 4 {
+        return Ok(None);
+    }
+    let (header_rows, header_lines) = header.unwrap_or_default();
+    let headed = header_rows.len();
+    let total = headed + grid.len();
+    if total
+        .checked_mul(ncols)
+        .is_none_or(|cells| cells > ctx.options.limits.max_table_cells)
+    {
+        return Err(Error::Limit("max_table_cells"));
+    }
+    let mut out = Vec::with_capacity(total);
+    for row in &header_rows {
+        let mut cells = Vec::new();
+        for (column, span, ids) in row {
+            ctx.cell()?;
+            let mut cell = Cell::plain(heading_text(rows, ids), *column);
+            cell.col_span = *span as u32;
+            cells.push(cell);
+        }
+        out.push(cells);
+    }
+    for row in grid {
+        let mut cells = Vec::with_capacity(ncols);
+        for (c, ids) in row.into_iter().enumerate() {
+            ctx.cell()?;
+            let glyphs: Vec<Glyph> = ids.iter().map(|&i| glyphs[i].clone()).collect();
+            let text = if glyphs.is_empty() {
+                String::new()
+            } else {
+                layout::text(glyphs, ctx)?
+            };
+            cells.push(Cell::plain(text, c));
+        }
+        out.push(cells);
+    }
+    let mut members = body;
+    members.extend(header_lines);
+    let all: Vec<&Glyph> = members
+        .iter()
+        .flat_map(|&r| rows[r].ids.iter().map(|&i| &glyphs[i]))
+        .collect();
+    let table = Table {
+        left: all.iter().map(|g| g.x).fold(f64::INFINITY, f64::min),
+        right: all.iter().map(|g| g.end).fold(f64::NEG_INFINITY, f64::max),
+        top: all.iter().map(|g| g.y).fold(f64::NEG_INFINITY, f64::max) + em,
+        bottom: all.iter().map(|g| g.y).fold(f64::INFINITY, f64::min) - em * 0.3,
+        em,
+        header_rows: headed,
+        rows: out,
+    };
+    Ok(Some((table, members)))
+}
+
+/// A fragment of the row list: (row, fragment index).
+type Part = (usize, usize);
+/// First and last column a heading covers.
+type Range = (usize, usize);
+/// Header cells as (first column, span, fragments top to bottom).
+type HeaderRow = Vec<(usize, usize, Vec<Part>)>;
+/// Header rows and the lines they use.
+type Header = (Vec<HeaderRow>, Vec<usize>);
+/// A heading line: its row, whether a heading spans columns, and the ranges.
+type HeadingLine = (usize, bool, Vec<Range>);
+
+fn heading_text(rows: &[Row], parts: &[Part]) -> String {
+    parts
+        .iter()
+        .map(|&(r, p)| rows[r].parts[p].text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Column headings stacked directly above the table: lines without values
+/// whose fragments each sit over a column. Consecutive lines of single-column
+/// headings fold into one row ("Xanomeline / Low Dose / (N=xxx)"); a line
+/// with a heading over several columns forms its own row with spans. Returns
+/// the header rows and the lines they use, or `None` unless at least half the
+/// columns get a heading.
+fn headings(
+    rows: &[Row],
+    taken: &[bool],
+    top: usize,
+    columns: &Columns,
+    em: f64,
+    ctx: &mut Context<'_>,
+) -> Result<Option<Header>, Error> {
+    let ncols = columns.spans.len();
+    // From the lowest line upward.
+    let mut found: Vec<HeadingLine> = Vec::new();
+    let mut below = top;
+    while below > 0 && found.len() < HEADER_LINES {
+        ctx.node()?;
+        let r = below - 1;
+        let row = &rows[r];
+        let limit = if found.is_empty() {
+            ROW_GAP
+        } else {
+            HEADER_GAP
+        };
+        if taken[r]
+            || rows[r].y - rows[below].y > em * limit
+            || row.parts.iter().any(|p| p.value || p.words > HEADER_WORDS)
+        {
+            break;
+        }
+        let Some(mut ranges) = row
+            .parts
+            .iter()
+            .map(|p| columns.covered(p, em))
+            .collect::<Option<Vec<_>>>()
+        else {
+            break;
+        };
+        // Headings of one line must not claim the same column.
+        if ranges.windows(2).any(|w| w[1].0 <= w[0].1) {
+            break;
+        }
+        columns.centre(&row.parts, &mut ranges, em);
+        let spanning = ranges.iter().any(|(a, b)| b > a);
+        // A line over the label column only is a title or caption, not a
+        // heading stacked on the others; so is a single centred heading over
+        // the label column and others.
+        if ranges.iter().all(|&(_, b)| b == 0)
+            || (spanning && ranges.len() == 1 && ranges[0].0 == 0)
+        {
+            break;
+        }
+        found.push((r, spanning, ranges));
+        below = r;
+    }
+    if found.is_empty() {
+        return Ok(None);
+    }
+    found.reverse();
+    let mut out: Vec<HeaderRow> = Vec::new();
+    let mut lines = Vec::new();
+    let mut i = 0;
+    while i < found.len() {
+        let spanning = found[i].1;
+        let mut j = i;
+        let mut parts: Vec<(usize, usize, (usize, usize))> = Vec::new();
+        while j < found.len() && found[j].1 == spanning {
+            let (r, _, ranges) = &found[j];
+            for (p, range) in ranges.iter().enumerate() {
+                parts.push((*r, p, *range));
+            }
+            lines.push(*r);
+            j += 1;
+        }
+        // Group headings whose column ranges overlap; lines stay top-down.
+        let mut groups: Vec<(usize, usize, Vec<Part>)> = Vec::new();
+        parts.sort_by_key(|&(r, p, (a, _))| (a, r, p));
+        for (r, p, (a, b)) in parts {
+            match groups.last_mut() {
+                Some(g) if a <= g.1 => {
+                    g.1 = g.1.max(b);
+                    g.2.push((r, p));
+                }
+                _ => groups.push((a, b, vec![(r, p)])),
+            }
+        }
+        let mut row: HeaderRow = Vec::new();
+        let mut column = 0;
+        for (a, b, mut parts) in groups {
+            parts.sort();
+            while column < a {
+                row.push((column, 1, Vec::new()));
+                column += 1;
+            }
+            row.push((a, b - a + 1, parts));
+            column = b + 1;
+        }
+        while column < ncols {
+            row.push((column, 1, Vec::new()));
+            column += 1;
+        }
+        out.push(row);
+        i = j;
+    }
+    let mut covered = vec![false; ncols];
+    for row in &out {
+        for (column, span, parts) in row {
+            if !parts.is_empty() {
+                covered[*column..column + span].fill(true);
+            }
+        }
+    }
+    if covered.iter().filter(|&&c| c).count() * 2 < ncols {
+        return Ok(None);
+    }
+    Ok(Some((out, lines)))
+}

@@ -248,6 +248,7 @@ pub(super) fn extract(
                 }
             }
             out.push(Table {
+                header_rows: 0,
                 left: first.left,
                 right: first.right,
                 top,

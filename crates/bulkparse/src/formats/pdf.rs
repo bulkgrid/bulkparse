@@ -15,6 +15,7 @@ mod sparse;
 mod standard_fonts;
 mod tables;
 mod unicode;
+mod whitespace_table;
 fn malformed(error: impl std::fmt::Display) -> Error {
     Error::Malformed(error.to_string())
 }
@@ -155,11 +156,14 @@ fn page_blocks(
                 blocks.push(ctx.block(
                     BlockContent::Table {
                         rows,
-                        header_rows: 0,
+                        header_rows: table.header_rows,
                     },
                     source.clone(),
                 )?);
-                ctx.diagnostic("pdf_table_inferred", "Inferred a table from painted boundaries, aligned data or repeated styled rows. Merged cells use rectangular boundaries or aligned header/label evidence; semantic headers are not inferred.",source.clone(),true);
+                ctx.diagnostic("pdf_table_inferred", "Inferred a table from painted boundaries, aligned data or repeated styled rows. Merged cells use rectangular boundaries or aligned header/label evidence; header rows are marked only when column headings are aligned above a whitespace table.",source.clone(),true);
+                if table.header_rows > 0 {
+                    ctx.diagnostic("pdf_table_header_inferred", "Marked column headings stacked above a table without rules as header rows; a heading spanning several columns is its own header row.",source.clone(),true);
+                }
             }
         }
     }
