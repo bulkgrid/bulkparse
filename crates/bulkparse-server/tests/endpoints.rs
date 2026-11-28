@@ -673,3 +673,24 @@ async fn error_responses_carry_the_documented_headers() {
     assert_versioned(&reply);
     assert_eq!(reply.headers["x-request-id"], "probe-405");
 }
+
+#[tokio::test]
+async fn a_form_deadline_cannot_extend_the_query_deadline() {
+    let (_, app) = start(fault_config());
+    let started = Instant::now();
+    let (content_type, body) = multipart("hang", b"x", &[("deadline_ms", "1500")]);
+    let reply = send(
+        &app,
+        Request::post("/v1/parse?deadline_ms=300")
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from(body))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::GATEWAY_TIMEOUT);
+    assert!(
+        started.elapsed() < Duration::from_millis(1200),
+        "{:?}",
+        started.elapsed()
+    );
+}

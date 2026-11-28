@@ -60,7 +60,7 @@ Parameters can be query parameters or multipart text fields. Unknown parameters 
 | `strict` | `false` | Fail (`422 incomplete`) instead of returning a partial result, judged for the requested `output`: JSON fails on parser-reported loss, Markdown also on loss from flattening (such as merged cells), as `bulkparse parse --strict --to <output>` does. |
 | `pdf_normalize_unicode` | `true` | As the CLI option of the same name. |
 | `max_pages` | 2000 | Lower the page limit for this request. Page ranges are not supported. |
-| `deadline_ms` | server deadline | Shorter deadline for this request; it cannot exceed the server's. |
+| `deadline_ms` | server deadline | Shorter deadline for this request; it cannot exceed the server's. The query value bounds the upload; a multipart field can only shorten the deadline further. |
 
 The `200` response is the `ParseResult` JSON: `pdf_inspection`, `document` (blocks with `source.page` and, for PDF running headers/footers, `furniture`), `status`, `diagnostics`, `coverage` and `parser_version`. Two more parts are added:
 

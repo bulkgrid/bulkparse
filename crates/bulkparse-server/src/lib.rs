@@ -1177,27 +1177,25 @@ async fn handle_parse(
         .clone()
         .try_acquire_owned()
         .map_err(|_| (busy(), None))?;
-    // One budget covers upload, queueing and parsing. A multipart
-    // `deadline_ms` can only shorten it, so the query deadline bounds the
-    // upload and the remainder goes to the pool.
-    let upload = tokio::time::timeout(
-        params.deadline(&app.config),
-        receive(app, request, &mut params),
-    )
-    .await
-    .map_err(|_| {
-        (
-            Failure::new(
-                StatusCode::REQUEST_TIMEOUT,
-                "upload_timeout",
-                "the upload did not finish within the request deadline",
-            ),
-            None,
-        )
-    })?
-    .map_err(|f| (f, None))?;
-    let remaining = params
-        .deadline(&app.config)
+    // One budget covers upload, queueing and parsing. The query deadline (or
+    // the server's) bounds the upload; a multipart `deadline_ms`, known only
+    // once the form is read, can shorten what remains but never extend it.
+    let budget = params.deadline(&app.config);
+    let upload = tokio::time::timeout(budget, receive(app, request, &mut params))
+        .await
+        .map_err(|_| {
+            (
+                Failure::new(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "upload_timeout",
+                    "the upload did not finish within the request deadline",
+                ),
+                None,
+            )
+        })?
+        .map_err(|f| (f, None))?;
+    let remaining = budget
+        .min(params.deadline(&app.config))
         .checked_sub(started.elapsed())
         .filter(|d| !d.is_zero())
         .ok_or_else(|| (job_failure(Some(&JobError::DeadlineExceeded)), None))?;
