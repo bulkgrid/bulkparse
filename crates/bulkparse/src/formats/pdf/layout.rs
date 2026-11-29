@@ -1236,10 +1236,264 @@ fn continues_column(lines: &[Line], order: &[usize], pos: usize) -> bool {
         && aligned(b, &lines[order[pos + 1]])
 }
 
+/// How a page-edge paragraph relates to the page margin.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum EdgeKind {
+    /// Its outermost line lies in the margin band.
+    Anchored,
+    /// It lies just inside the band, with only anchored or chained text
+    /// between it and the edge (a confidentiality line above the page
+    /// number). It counts as furniture only when that text is furniture too.
+    Chained,
+    /// It starts in the band but runs on into the body, as when a running
+    /// header is set too close to the first body line to stand apart.
+    Glued,
+}
+
+/// A page-edge paragraph: the edge (top = `true`), how it sits there, the
+/// distance of its outermost line from the edge and that line's size, its
+/// number of lines, and which of the first 64 of them lie in the band itself.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) struct Edge {
+    pub(super) top: bool,
+    pub(super) kind: EdgeKind,
+    pub(super) depth: f64,
+    pub(super) em: f64,
+    pub(super) lines: usize,
+    pub(super) strict: u64,
+}
+
+// Candidate page furniture: paragraphs at the top or bottom page edge. Each
+// such paragraph gets its own piece; repetition across pages is checked later.
+// Besides ordinary paragraph breaks, a font-size change next to band text
+// separates it, so a small footer cannot extend the body paragraph above it.
+// Returns each paragraph's edge and start.
+fn page_edges(
+    lines: &[Line],
+    order: &[usize],
+    levels: &[u8],
+    [_, bottom, _, top]: [f64; 4],
+) -> Vec<Option<(Edge, usize)>> {
+    // Running headers and footers sit in the page margins, within an inch of
+    // the edge (less on small pages). Body text normally starts further in.
+    // A multi-line header can reach half as far again.
+    let band = ((top - bottom) * 0.12).min(72.);
+    let reach = band * 1.5;
+    // The edge a line lies near, and whether it lies in the band itself.
+    let zone = |l: &Line| {
+        if l.table.is_some() || l.complete_field {
+            None
+        } else if l.y > top - reach {
+            Some((true, l.y > top - band))
+        } else if l.y < bottom + reach {
+            Some((false, l.y < bottom + band))
+        } else {
+            None
+        }
+    };
+    let zones: Vec<_> = order.iter().map(|&i| zone(&lines[i])).collect();
+    let candidates: Vec<_> = zones
+        .iter()
+        .map(|z| z.and_then(|(top, strict)| strict.then_some(top)))
+        .collect();
+    let separated = |pos: usize| {
+        let (a, b) = (order[pos - 1], order[pos]);
+        let (p, l) = (&lines[a], &lines[b]);
+        levels[a] > 0
+            || levels[b] > 0
+            || p.table.is_some()
+            || l.table.is_some()
+            || (l.y > p.y + p.em * 0.5 && !continues_column(lines, order, pos))
+            || p.y - l.y > 1.7 * p.em.max(l.em)
+            || ((candidates[pos - 1].is_some() || candidates[pos].is_some())
+                && (p.em - l.em).abs() > p.em.max(l.em) * 0.15)
+    };
+    // Distance of a line from the given edge.
+    let depth = |pos: usize, top_edge: bool| {
+        let y = lines[order[pos]].y;
+        if top_edge {
+            top - y
+        } else {
+            y - bottom
+        }
+    };
+    let outermost = |side: bool, start: usize, end: usize| {
+        (start..end)
+            .min_by(|&a, &b| depth(a, side).total_cmp(&depth(b, side)))
+            .unwrap()
+    };
+    let edge = |side: bool, kind: EdgeKind, start: usize, end: usize| Edge {
+        top: side,
+        kind,
+        depth: depth(outermost(side, start, end), side),
+        em: lines[order[outermost(side, start, end)]].em,
+        lines: end - start,
+        strict: (start..end).take(64).enumerate().fold(0, |mask, (k, pos)| {
+            if zones[pos] == Some((side, true)) {
+                mask | 1 << k
+            } else {
+                mask
+            }
+        }),
+    };
+    let mut edges = vec![None; order.len()];
+    // Paragraphs lying wholly near one edge whose outermost line is not in
+    // the band: (edge, start, end, outermost depth).
+    let mut inner = Vec::new();
+    let mut start = 0;
+    while start < order.len() {
+        let mut end = start + 1;
+        while end < order.len() && !separated(end) {
+            end += 1;
+        }
+        let here = &zones[start..end];
+        if let Some((side, _)) = here[0] {
+            if here.iter().all(|z| z.is_some_and(|(s, _)| s == side)) {
+                let outer = outermost(side, start, end);
+                if zones[outer].is_some_and(|(_, strict)| strict) {
+                    let edge = edge(side, EdgeKind::Anchored, start, end);
+                    edges[start..end].fill(Some((edge, start)));
+                } else {
+                    inner.push((side, start, end, depth(outer, side)));
+                }
+            }
+        }
+        // A paragraph that starts (at the top) or ends (at the bottom) in the
+        // band and runs on into the body.
+        let glued = if candidates[start] == Some(true) {
+            Some(true)
+        } else if candidates[end - 1] == Some(false) {
+            Some(false)
+        } else {
+            None
+        };
+        if let Some(side) = glued {
+            if edges[start].is_none() && end - start > 1 && here.iter().any(Option::is_none) {
+                let edge = edge(side, EdgeKind::Glued, start, end);
+                edges[start..end].fill(Some((edge, start)));
+            }
+        }
+        start = end;
+    }
+    // Walk outward-in from each edge that has an anchored paragraph: an inner
+    // paragraph chains on while every line nearer the edge than its own
+    // outermost line belongs to an anchored or chained paragraph, and no
+    // other text shares a row with it (a table shell's "Page 1 of n" beside
+    // its "Protocol:" line). Inner paragraphs side by side are left to the
+    // document-level check.
+    for side in [true, false] {
+        let anchored = |e: &Option<(Edge, usize)>| {
+            e.is_some_and(|(e, _)| e.top == side && e.kind == EdgeKind::Anchored)
+        };
+        if !edges.iter().any(anchored) {
+            continue;
+        }
+        let mut in_inner = vec![false; order.len()];
+        for &(s, start, end, _) in &inner {
+            if s == side {
+                in_inner[start..end].fill(true);
+            }
+        }
+        let mut near: Vec<usize> = (0..order.len())
+            .filter(|&pos| depth(pos, side) <= reach + lines[order[pos]].em)
+            .collect();
+        near.sort_by(|&a, &b| depth(a, side).total_cmp(&depth(b, side)));
+        let mut paragraphs: Vec<_> = inner.iter().filter(|p| p.0 == side).collect();
+        paragraphs.sort_by(|a, b| a.3.total_cmp(&b.3));
+        let mut next = 0;
+        for &(_, start, end, outer) in paragraphs {
+            let shares_row = (start..end).any(|pos| {
+                let (d, em) = (depth(pos, side), lines[order[pos]].em);
+                let from = near.partition_point(|&q| depth(q, side) < d - em * 0.5);
+                near[from..]
+                    .iter()
+                    .take_while(|&&q| depth(q, side) <= d + em * 0.5)
+                    .any(|&q| {
+                        // A table's placeholder line marks its top edge,
+                        // not a row of text.
+                        !(start..end).contains(&q)
+                            && !in_inner[q]
+                            && lines[order[q]].table.is_none()
+                            && edges[q]
+                                .is_none_or(|(e, _)| e.top != side || e.kind == EdgeKind::Glued)
+                    })
+            });
+            if shares_row {
+                break;
+            }
+            // Every line nearer the edge must already be furniture.
+            while next < near.len() && depth(near[next], side) < outer {
+                if edges[near[next]].is_none_or(|(e, _)| e.top != side || e.kind == EdgeKind::Glued)
+                {
+                    break;
+                }
+                next += 1;
+            }
+            if next < near.len() && depth(near[next], side) < outer {
+                break;
+            }
+            let edge = edge(side, EdgeKind::Chained, start, end);
+            edges[start..end].fill(Some((edge, start)));
+        }
+    }
+    edges
+}
+
+// Whether a line break falls inside a hyphenated word that must stay whole.
+// A soft hyphen (U+00AD) only marks a break and is removed by the caller. A
+// printed hyphen is kept and joins the lines only where it is evidently part
+// of a compound: the next line starts with a capital or digit ("ADAS-" +
+// "Cog"), or the part before the hyphen has digits or is all capitals ("12-"
+// + "week"). Typeset hyphenation ("compati-" + "bility") looks the same as a
+// lowercase compound ("pre-" + "specified"), so those line breaks stay as
+// printed; removing or keeping the hyphen there would invent text.
+fn line_end_hyphen(previous: &str, next: &str) -> bool {
+    let Some(first) = next.chars().next().filter(|c| c.is_alphanumeric()) else {
+        return false;
+    };
+    if let Some(word) = previous.strip_suffix('\u{ad}') {
+        return word.ends_with(char::is_alphabetic);
+    }
+    let Some(prefix) = previous.strip_suffix(['-', '\u{2010}']) else {
+        return false;
+    };
+    let word = prefix
+        .rsplit(|c: char| !c.is_alphanumeric())
+        .next()
+        .unwrap_or_default();
+    !word.is_empty()
+        && (first.is_uppercase()
+            || first.is_numeric()
+            || word.chars().any(char::is_numeric)
+            || (word.chars().count() >= 2 && word.chars().all(char::is_uppercase)))
+}
+
+// The physical next line of the same paragraph: same type size, below the
+// previous line, and overlapping it horizontally. Superscripts and fragments of
+// a neighbouring column can sit between two lines in reading order.
+fn continues_below(previous: &Line, next: &Line) -> bool {
+    let em = previous.em.max(next.em);
+    (previous.em - next.em).abs() <= em * 0.15
+        && previous.y - next.y >= previous.em.min(next.em) * 0.6
+        && next.x < previous.end
+        && next.end > previous.x
+}
+
+fn strip_soft_hyphen(out: &mut String) {
+    if out.ends_with('\u{ad}') {
+        out.pop();
+    }
+}
+
 pub(super) enum Piece {
     CalloutStart,
     Text(String),
-    Heading(u8, String),
+    /// A paragraph at the top or bottom page edge. A document-level pass
+    /// decides whether it repeats as a running header or footer.
+    Edge(Edge, String),
+    /// A heading, and the page edge it sits at when it is a furniture
+    /// candidate (running titles are sometimes styled like headings).
+    Heading(u8, String, Option<Edge>),
     Table(usize),
 }
 
@@ -1384,6 +1638,10 @@ fn arrange_impl(
         }
         if lines.len() > first_line + 1 {
             let fragments = lines.split_off(first_line);
+            // Word headings often put a tab stop between the outline number
+            // and its title. When the row holds only those two fragments, a
+            // wider gap still separates a number from its own title.
+            let marker_and_title = fragments.len() == 2;
             let mut merged: Vec<Line> = Vec::new();
             for next in fragments {
                 if let Some(prev) = merged.last_mut() {
@@ -1412,7 +1670,11 @@ fn arrange_impl(
                                 .filter(|c| c.is_alphabetic())
                                 .all(|c| c.is_uppercase()))
                         && (prev.em - next.em).abs() < 0.5
-                        && next.x - prev.end <= next.em * 3.
+                        && (next.x - prev.end <= next.em * 3.
+                            || (marker_and_title
+                                && prev.text.ends_with(['.', ')'])
+                                && prev.bold == next.bold
+                                && next.x - prev.end <= next.em * 6.))
                     {
                         prev.text.push(' ');
                         prev.text.push_str(&next.text);
@@ -1555,20 +1817,33 @@ fn arrange_impl(
     let callout = page
         .and_then(|p| p.page_box)
         .and_then(|bbox| bottom_callout(&lines, &order, bbox));
+    let edges = match page.and_then(|p| p.page_box) {
+        Some(bbox) if infer_headings => page_edges(&lines, &order, &levels, bbox),
+        _ => vec![None; order.len()],
+    };
+    let band_side =
+        |edge: Option<Edge>| edge.filter(|e| e.kind != EdgeKind::Chained).map(|e| e.top);
+    // The page-edge paragraph, if any, that the text in `out` belongs to.
+    let mut out_edge = None;
+    let flush = |out: &mut String, edge: Option<(Edge, usize)>, pieces: &mut Vec<Piece>| {
+        if !out.is_empty() {
+            let text = std::mem::take(out);
+            pieces.push(match edge {
+                Some((edge, _)) => Piece::Edge(edge, text),
+                None => Piece::Text(text),
+            });
+        }
+    };
     for (pos, &i) in order.iter().enumerate() {
         let l = &lines[i];
         if callout == Some(pos) {
-            if !out.is_empty() {
-                pieces.push(Piece::Text(std::mem::take(&mut out)));
-            }
+            flush(&mut out, out_edge, &mut pieces);
             pieces.push(Piece::CalloutStart);
             previous = None;
             previous_heading = None;
         }
         if levels[i] > 0 {
-            if !out.is_empty() {
-                pieces.push(Piece::Text(std::mem::take(&mut out)));
-            }
+            flush(&mut out, out_edge, &mut pieces);
             let joins = previous_heading.is_some_and(|p| {
                 !p.complete_field
                     && !l.complete_field
@@ -1579,13 +1854,21 @@ fn arrange_impl(
                     && p.y - l.y > l.em * 0.5
                     && p.y - l.y < l.em * 1.65
             });
-            if joins {
-                if let Some(Piece::Heading(_, text)) = pieces.last_mut() {
+            let edge = edges[pos].map(|(edge, _)| edge);
+            match pieces.last_mut() {
+                // Wrapped heading lines join unless one lies in a margin band
+                // and the other does not. A heading that joins a line
+                // further in is body text, not a chained edge line.
+                Some(Piece::Heading(_, text, previous))
+                    if joins && band_side(*previous) == band_side(edge) =>
+                {
                     text.push(' ');
                     text.push_str(&l.text);
+                    if previous.map(|e| e.kind) != edge.map(|e| e.kind) {
+                        *previous = None;
+                    }
                 }
-            } else {
-                pieces.push(Piece::Heading(levels[i], l.text.clone()));
+                _ => pieces.push(Piece::Heading(levels[i], l.text.clone(), edge)),
             }
             previous_heading = Some(l);
             previous = None;
@@ -1593,31 +1876,44 @@ fn arrange_impl(
         }
         previous_heading = None;
         if let Some(index) = l.table {
-            if !out.is_empty() {
-                pieces.push(Piece::Text(std::mem::take(&mut out)));
-            }
+            flush(&mut out, out_edge, &mut pieces);
             pieces.push(Piece::Table(index));
             previous = None;
             continue;
         }
+        if edges[pos] != out_edge {
+            // `page_edges` starts and ends edge paragraphs only at breaks.
+            flush(&mut out, out_edge, &mut pieces);
+            out_edge = edges[pos];
+            previous = None;
+        }
         if let Some(p) = previous {
+            let hyphen = !p.rtl && !l.rtl && line_end_hyphen(&p.text, &l.text);
             if l.y > p.y + p.em * 0.5 && infer_headings && continues_column(&lines, &order, pos) {
-                if !p
+                if hyphen {
+                    strip_soft_hyphen(&mut out);
+                } else if !p
                     .text
                     .strip_suffix(['-', '/'])
                     .is_some_and(|prefix| prefix.ends_with(char::is_alphanumeric))
                 {
                     out.push(' ');
                 }
+            } else if p.y - l.y > 1.7 * p.em.max(l.em) || l.y > p.y + p.em * 0.5 {
+                out.push_str("\n\n");
+            } else if hyphen && continues_below(p, l) {
+                // The next line completes the hyphenated word. Keep the word
+                // whole instead of leaving a line break inside it.
+                strip_soft_hyphen(&mut out);
             } else {
                 out.push('\n');
-                if p.y - l.y > 1.7 * p.em.max(l.em) || l.y > p.y + p.em * 0.5 {
-                    out.push('\n');
-                }
             }
         }
         out.push_str(&l.text);
         previous = Some(l);
+    }
+    if out_edge.is_some() {
+        flush(&mut out, out_edge, &mut pieces);
     }
     for orientation in 1..=4 {
         let mut group: Vec<_> = rotated
