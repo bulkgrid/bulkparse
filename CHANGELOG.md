@@ -8,6 +8,7 @@
 - PDF: join a hyphenated line break only when the continuation is the physical next line: same type size, below, and horizontally overlapping. Superscripts and neighbouring-column fragments read between the two lines are no longer glued onto the word (`high-2`, `27-Prior`).
 - PDF: keep an outline number with its title when a tab stop separates them (`4.` ⇥ `STUDY DESIGN` → heading `4. STUDY DESIGN`).
 - PDF: mark running page headers and footers with a new optional block field `furniture` (`page_header` / `page_footer`), detected from text repeated at the top or bottom page edge on at least three pages. Markdown still renders them but never joins them with body text across pages. Rust code that builds `Block` with a struct literal must add `furniture: None`.
+- PDF: apply the page `/Rotate` entry, including an inherited one. Landscape pages stored as rotated portrait pages, as Word and Distiller write table and listing shells, are now read upright: their text is no longer reported as rotated (`pdf_rotated_text`) and excluded from table detection, and running headers and footers are found on the displayed page edges.
 
 ## 0.1.4 — 2026-11-22
 

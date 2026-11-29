@@ -616,7 +616,12 @@ pub(super) fn extract(
         active: Vec::new(),
         source,
     };
-    walker.page.image_coverage.page_box = page_box(doc, id, walker.ctx)?;
+    let stored = page_box(doc, id, walker.ctx)?;
+    // Draw in display space: /Rotate turns the page clockwise for viewing, so
+    // a landscape page stored as rotated portrait reads upright. Every
+    // coordinate below (glyphs, rules, images, clips) passes through this.
+    let (display, page_box) = display(rotation(doc, id, walker.ctx)?, stored);
+    walker.page.image_coverage.page_box = page_box;
     // Annotation appearances and optional content require visual inspection.
     if doc
         .get_dictionary(id)
@@ -630,10 +635,58 @@ pub(super) fn extract(
     walker.walk(
         &doc.get_page_content(id).map_err(malformed)?,
         &resources,
-        State::initial(),
+        State {
+            ctm: display,
+            ..State::initial()
+        },
         0,
     )?;
     Ok(walker.page)
+}
+
+// The inheritable /Rotate entry in degrees clockwise, normalised to 0, 90, 180
+// or 270. Viewers ignore values that are not multiples of 90.
+fn rotation(doc: &Document, id: ObjectId, ctx: &Context<'_>) -> Result<i64, Error> {
+    let mut current = id;
+    let mut seen = HashSet::new();
+    loop {
+        ctx.depth(seen.len())?;
+        if !seen.insert(current) {
+            return Err(malformed("cyclic PDF page tree"));
+        }
+        let node = doc.get_dictionary(current).map_err(malformed)?;
+        if let Ok(value) = node.get(b"Rotate") {
+            let degrees = match object(doc, value) {
+                Ok(Object::Integer(n)) => *n,
+                Ok(Object::Real(n)) if n.fract() == 0. && n.abs() < 1e9 => *n as i64,
+                _ => 0,
+            };
+            return Ok(if degrees % 90 == 0 {
+                degrees.rem_euclid(360)
+            } else {
+                0
+            });
+        }
+        match node.get(b"Parent").and_then(Object::as_reference) {
+            Ok(parent) => current = parent,
+            Err(_) => return Ok(0),
+        }
+    }
+}
+
+// The transform from user space to the displayed page, and the displayed page
+// box. The displayed box starts at the origin; an unrotated page is unchanged.
+// Without a known box, the page turns about the origin.
+fn display(rotation: i64, page_box: Option<[f64; 4]>) -> (Matrix, Option<[f64; 4]>) {
+    let [x0, y0, x1, y1] = page_box.unwrap_or_default();
+    let (w, h) = (x1 - x0, y1 - y0);
+    let (matrix, size) = match rotation {
+        90 => ([0., -1., 1., 0., -y0, x1], [h, w]),
+        180 => ([-1., 0., 0., -1., x1, y1], [w, h]),
+        270 => ([0., 1., -1., 0., y1, -x0], [h, w]),
+        _ => return (Matrix::default(), page_box),
+    };
+    (Matrix(matrix), page_box.map(|_| [0., 0., size[0], size[1]]))
 }
 
 // Resolve inherited boxes independently: CropBox may be on a different ancestor
