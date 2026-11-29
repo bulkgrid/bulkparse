@@ -295,28 +295,55 @@ fn mark_furniture(
             }
         })
         .collect();
-    // Chained blocks, nearest the edge first.
-    let mut chained: Vec<usize> = (0..candidates.len())
-        .filter(|&c| candidates[c].1.kind == EdgeKind::Chained)
-        .collect();
-    chained.sort_by(|&a, &b| candidates[a].1.depth.total_cmp(&candidates[b].1.depth));
+    // A chained block counts only when the candidates nearer the edge, or on
+    // its own row, on its page are wholly furniture, and when its lines recur
+    // on at least half the pages with furniture anchored at that edge: a
+    // running line runs on nearly every page, while a label under the header
+    // ("CCI" redaction marks) or a table shell's own "Page 1 of n" recurs on
+    // a few.
+    let mut anchored_pages = [BTreeSet::new(), BTreeSet::new()];
+    for (c, (_, edge, page, lines, _)) in candidates.iter().enumerate() {
+        if edge.kind == EdgeKind::Anchored && runs[c] == lines.len() {
+            anchored_pages[usize::from(edge.top)].insert(*page);
+        }
+    }
     // Candidates follow page order, so each page's candidates are one range.
     let mut on_page = HashMap::<u32, std::ops::Range<usize>>::new();
     for (c, (_, _, page, ..)) in candidates.iter().enumerate() {
         on_page.entry(*page).or_insert(c..c).end = c + 1;
     }
-    for c in chained {
-        let (_, edge, page, ..) = &candidates[c];
-        let nearer_furniture = on_page[page].clone().all(|o| {
-            let (_, other, other_page, lines, _) = &candidates[o];
-            o == c
-                || other_page != page
-                || other.top != edge.top
-                || other.depth >= edge.depth
-                || runs[o] == lines.len()
-        });
-        if !nearer_furniture {
+    for (c, (_, edge, _, lines, _)) in candidates.iter().enumerate() {
+        let anchors = anchored_pages[usize::from(edge.top)].len();
+        if edge.kind == EdgeKind::Chained
+            && !lines.iter().all(|line| {
+                pages
+                    .get(&(edge.top, true, furniture_key(line, true)))
+                    .is_some_and(|p| 2 * p.len() >= anchors)
+            })
+        {
             runs[c] = 0;
+        }
+    }
+    // Rejecting one chained block can reject another beside or beyond it.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for c in 0..candidates.len() {
+            let (_, edge, page, ..) = &candidates[c];
+            if edge.kind != EdgeKind::Chained || runs[c] == 0 {
+                continue;
+            }
+            let nearer_furniture = on_page[page].clone().all(|o| {
+                let (_, other, _, other_lines, _) = &candidates[o];
+                o == c
+                    || other.top != edge.top
+                    || other.depth > edge.depth + edge.em * 0.5
+                    || runs[o] == other_lines.len()
+            });
+            if !nearer_furniture {
+                runs[c] = 0;
+                changed = true;
+            }
         }
     }
     // Lines may be split off a block only where they also make up whole

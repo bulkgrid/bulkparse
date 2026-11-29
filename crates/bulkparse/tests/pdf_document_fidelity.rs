@@ -637,3 +637,66 @@ fn roman_page_numbers_and_split_header_lines_still_repeat() {
         "{blocks:#?}"
     );
 }
+
+#[test]
+fn a_label_under_the_header_on_a_few_pages_stays_body() {
+    // A redaction label ("CCI") is set just inside the band, directly under
+    // the running header, on three of eight pages. It repeats exactly, but a
+    // running line runs on nearly every page with a header.
+    let page = |n: usize| {
+        let label = if (2..=4).contains(&n) {
+            "BT /F1 10 Tf 1 0 0 1 72 704 Tm (CCI) Tj ET"
+        } else {
+            ""
+        };
+        format!(
+            "BT /F1 10 Tf 1 0 0 1 72 740 Tm (Company Confidential) Tj
+             0 -12 Td (Protocol 209976 Amendment 4) Tj ET {label} {BODY}"
+        )
+    };
+    let blocks = furniture_blocks(&courier((1..=8).map(page).collect()));
+    let headers = blocks
+        .iter()
+        .filter(|(_, f, _)| *f == Some(Furniture::PageHeader))
+        .count();
+    assert_eq!(headers, 8, "{blocks:#?}");
+    for n in 2..=4 {
+        assert!(blocks.contains(&(n, None, "CCI".into())), "{blocks:#?}");
+    }
+}
+
+#[test]
+fn text_sharing_a_row_with_body_text_under_the_header_stays_body() {
+    // A table shell under the running header prints its own "Page 1 of n" on
+    // the row of its "Protocol:" line, whose paragraph runs on into the body.
+    // Two columns of shell text below make the page read column by column.
+    let mut columns = String::new();
+    for row in 0..12 {
+        let y = 640 - row * 14;
+        columns.push_str(&format!(
+            " 1 0 0 1 72 {y} Tm (Left shell row {row} text) Tj 1 0 0 1 400 {y} Tm (Right shell row {row}) Tj"
+        ));
+    }
+    let page = |n: usize| {
+        format!(
+            "BT /F1 10 Tf 1 0 0 1 72 760 Tm (CDISC Pilot Project) Tj ET
+             BT /F1 10 Tf 1 0 0 1 72 694 Tm (Protocol: CDISC{n}) Tj
+             0 -14 Td (Population: Efficacy) Tj ET
+             BT /F1 10 Tf 1 0 0 1 480 694 Tm (Page 1 of n) Tj ET BT /F1 10 Tf{columns} ET"
+        )
+    };
+    let blocks = furniture_blocks(&courier((1..=4).map(page).collect()));
+    for n in 1..=4 {
+        assert!(
+            blocks.contains(&(n, Some(Furniture::PageHeader), "CDISC Pilot Project".into())),
+            "{blocks:#?}"
+        );
+    }
+    assert!(
+        blocks
+            .iter()
+            .filter(|(_, _, t)| t.contains("Page 1 of n"))
+            .all(|(_, f, _)| f.is_none()),
+        "{blocks:#?}"
+    );
+}

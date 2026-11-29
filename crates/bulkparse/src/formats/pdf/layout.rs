@@ -1251,13 +1251,14 @@ pub(super) enum EdgeKind {
 }
 
 /// A page-edge paragraph: the edge (top = `true`), how it sits there, the
-/// distance of its outermost line from the edge, its number of lines, and
-/// which of the first 64 of them lie in the band itself.
+/// distance of its outermost line from the edge and that line's size, its
+/// number of lines, and which of the first 64 of them lie in the band itself.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) struct Edge {
     pub(super) top: bool,
     pub(super) kind: EdgeKind,
     pub(super) depth: f64,
+    pub(super) em: f64,
     pub(super) lines: usize,
     pub(super) strict: u64,
 }
@@ -1316,12 +1317,16 @@ fn page_edges(
             y - bottom
         }
     };
+    let outermost = |side: bool, start: usize, end: usize| {
+        (start..end)
+            .min_by(|&a, &b| depth(a, side).total_cmp(&depth(b, side)))
+            .unwrap()
+    };
     let edge = |side: bool, kind: EdgeKind, start: usize, end: usize| Edge {
         top: side,
         kind,
-        depth: (start..end)
-            .map(|pos| depth(pos, side))
-            .fold(f64::INFINITY, f64::min),
+        depth: depth(outermost(side, start, end), side),
+        em: lines[order[outermost(side, start, end)]].em,
         lines: end - start,
         strict: (start..end).take(64).enumerate().fold(0, |mask, (k, pos)| {
             if zones[pos] == Some((side, true)) {
@@ -1344,9 +1349,7 @@ fn page_edges(
         let here = &zones[start..end];
         if let Some((side, _)) = here[0] {
             if here.iter().all(|z| z.is_some_and(|(s, _)| s == side)) {
-                let outer = (start..end)
-                    .min_by(|&a, &b| depth(a, side).total_cmp(&depth(b, side)))
-                    .unwrap();
+                let outer = outermost(side, start, end);
                 if zones[outer].is_some_and(|(_, strict)| strict) {
                     let edge = edge(side, EdgeKind::Anchored, start, end);
                     edges[start..end].fill(Some((edge, start)));
@@ -1374,7 +1377,10 @@ fn page_edges(
     }
     // Walk outward-in from each edge that has an anchored paragraph: an inner
     // paragraph chains on while every line nearer the edge than its own
-    // outermost line belongs to an anchored or chained paragraph.
+    // outermost line belongs to an anchored or chained paragraph, and no
+    // other text shares a row with it (a table shell's "Page 1 of n" beside
+    // its "Protocol:" line). Inner paragraphs side by side are left to the
+    // document-level check.
     for side in [true, false] {
         let anchored = |e: &Option<(Edge, usize)>| {
             e.is_some_and(|(e, _)| e.top == side && e.kind == EdgeKind::Anchored)
@@ -1382,14 +1388,39 @@ fn page_edges(
         if !edges.iter().any(anchored) {
             continue;
         }
+        let mut in_inner = vec![false; order.len()];
+        for &(s, start, end, _) in &inner {
+            if s == side {
+                in_inner[start..end].fill(true);
+            }
+        }
         let mut near: Vec<usize> = (0..order.len())
-            .filter(|&pos| depth(pos, side) <= reach)
+            .filter(|&pos| depth(pos, side) <= reach + lines[order[pos]].em)
             .collect();
         near.sort_by(|&a, &b| depth(a, side).total_cmp(&depth(b, side)));
         let mut paragraphs: Vec<_> = inner.iter().filter(|p| p.0 == side).collect();
         paragraphs.sort_by(|a, b| a.3.total_cmp(&b.3));
         let mut next = 0;
         for &(_, start, end, outer) in paragraphs {
+            let shares_row = (start..end).any(|pos| {
+                let (d, em) = (depth(pos, side), lines[order[pos]].em);
+                let from = near.partition_point(|&q| depth(q, side) < d - em * 0.5);
+                near[from..]
+                    .iter()
+                    .take_while(|&&q| depth(q, side) <= d + em * 0.5)
+                    .any(|&q| {
+                        // A table's placeholder line marks its top edge,
+                        // not a row of text.
+                        !(start..end).contains(&q)
+                            && !in_inner[q]
+                            && lines[order[q]].table.is_none()
+                            && edges[q]
+                                .is_none_or(|(e, _)| e.top != side || e.kind == EdgeKind::Glued)
+                    })
+            });
+            if shares_row {
+                break;
+            }
             // Every line nearer the edge must already be furniture.
             while next < near.len() && depth(near[next], side) < outer {
                 if edges[near[next]].is_none_or(|(e, _)| e.top != side || e.kind == EdgeKind::Glued)
