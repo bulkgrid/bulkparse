@@ -8,6 +8,7 @@
 - PDF: join a hyphenated line break only when the continuation is the physical next line: same type size, below, and horizontally overlapping. Superscripts and neighbouring-column fragments read between the two lines are no longer glued onto the word (`high-2`, `27-Prior`).
 - PDF: keep an outline number with its title when a tab stop separates them (`4.` ⇥ `STUDY DESIGN` → heading `4. STUDY DESIGN`).
 - PDF: mark running page headers and footers with a new optional block field `furniture` (`page_header` / `page_footer`), detected from text repeated at the top or bottom page edge on at least three pages. Markdown still renders them but never joins them with body text across pages. Rust code that builds `Block` with a struct literal must add `furniture: None`.
+- PDF: running headers and footers are recognised in more layouts: a header whose lines reach up to half an inch past the one-inch margin band, a confidentiality line set just inside a recognised footer, front-matter pages numbered in roman numerals, and a header split into two blocks on some pages. A header set so close to the first body line that both read as one paragraph is split off into its own block when the same lines stand alone as a header on other pages; block IDs stay ascending.
 
 ## 0.1.4 — 2026-11-22
 

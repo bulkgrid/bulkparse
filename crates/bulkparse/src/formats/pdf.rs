@@ -20,7 +20,7 @@ fn malformed(error: impl std::fmt::Display) -> Error {
 }
 /// Blocks of one page, the index of a bottom callout, and the indices of
 /// blocks found at the top (`true`) or bottom page edge.
-type PageBlocks = (Vec<Block>, Option<usize>, Vec<(usize, bool)>);
+type PageBlocks = (Vec<Block>, Option<usize>, Vec<(usize, layout::Edge)>);
 
 fn page_blocks(
     mut page: positioned::Page,
@@ -111,14 +111,14 @@ fn page_blocks(
     for piece in pieces {
         match piece {
             layout::Piece::CalloutStart => callout = Some(blocks.len()),
-            layout::Piece::Edge(top, text) => {
+            layout::Piece::Edge(edge, text) => {
                 let start = blocks.len();
                 blocks.extend(super::text::parse(&text, ctx, source.clone())?);
-                edges.extend((start..blocks.len()).map(|i| (i, top)));
+                edges.extend((start..blocks.len()).map(|i| (i, edge)));
             }
             layout::Piece::Heading(level, text, edge) => {
-                if let Some(top) = edge {
-                    edges.push((blocks.len(), top));
+                if let Some(edge) = edge {
+                    edges.push((blocks.len(), edge));
                 }
                 ctx.text(&text)?;
                 blocks.push(ctx.block(
@@ -166,75 +166,244 @@ fn page_blocks(
     Ok((blocks, callout, edges))
 }
 
-/// Text used to recognise the same running header or footer on every page:
-/// whitespace is collapsed, each run of digits stands for any page number and
-/// line order is ignored (fragments of one header row can be read in either
-/// order).
-fn furniture_key(block: &Block) -> Option<String> {
+/// The text lines of a paragraph or heading made only of text.
+fn block_lines(block: &Block) -> Option<Vec<&str>> {
     let (BlockContent::Paragraph { inlines } | BlockContent::Heading { inlines, .. }) =
         &block.content
     else {
         return None;
     };
-    let mut text = String::new();
-    for inline in inlines {
-        let crate::Inline::Text { text: part } = inline else {
-            return None;
-        };
-        text.push_str(part);
-    }
-    let mut lines: Vec<String> = text
-        .lines()
-        .map(|line| {
-            let mut key = String::new();
-            for word in line.split_whitespace() {
-                if !key.is_empty() {
-                    key.push(' ');
-                }
-                for c in word.chars() {
-                    if !c.is_ascii_digit() {
-                        key.push(c);
-                    } else if !key.ends_with('#') {
-                        key.push('#');
-                    }
-                }
-            }
-            key
-        })
-        .filter(|key| !key.is_empty())
-        .collect();
-    lines.sort_unstable();
-    (!lines.is_empty()).then(|| lines.join("\n"))
+    let [crate::Inline::Text { text }] = inlines.as_slice() else {
+        return None;
+    };
+    Some(text.lines().collect())
 }
 
-/// Mark page-edge blocks whose text repeats at the same edge on at least
-/// `FURNITURE_PAGES` pages as running headers or footers.
-fn mark_furniture(blocks: &mut [Block], edges: &std::collections::HashMap<String, bool>) {
+/// Text used to recognise the same running-header or footer line on every
+/// page. Whitespace is collapsed. Unless `exact`, each run of digits and each
+/// roman numeral word stands for any page number.
+fn furniture_key(line: &str, exact: bool) -> String {
+    let mut key = String::new();
+    for word in line.split_whitespace() {
+        if !key.is_empty() {
+            key.push(' ');
+        }
+        if exact {
+            key.push_str(word);
+        } else if roman(word) {
+            key.push('#');
+        } else {
+            for c in word.chars() {
+                if !c.is_ascii_digit() {
+                    key.push(c);
+                } else if !key.ends_with('#') {
+                    key.push('#');
+                }
+            }
+        }
+    }
+    key
+}
+
+/// Whether a word is a roman numeral up to 39 (front-matter page numbers), in
+/// one letter case.
+fn roman(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    if word != lower && word != word.to_ascii_uppercase() {
+        return false;
+    }
+    let ones = lower.trim_start_matches('x');
+    let tens = lower.len() - ones.len();
+    tens <= 3
+        && ((ones.is_empty() && tens > 0)
+            || ["i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix"].contains(&ones))
+}
+
+/// Mark page-edge blocks as running headers or footers. Each line must recur
+/// at the same edge on at least `FURNITURE_PAGES` pages: a line in the margin
+/// band with any page number, a line further in exactly. When only the lines
+/// nearest the edge recur, they are split off into their own block (a header
+/// set too close to the first body line). A chained block counts only when
+/// the edge blocks nearer the edge on its page are wholly furniture.
+fn mark_furniture(
+    blocks: &mut Vec<Block>,
+    edges: &std::collections::HashMap<String, layout::Edge>,
+    ctx: &mut Context<'_>,
+) -> Result<(), Error> {
+    use layout::EdgeKind;
+    use std::collections::{BTreeSet, HashMap};
     const FURNITURE_PAGES: usize = 3;
     if edges.is_empty() {
-        return;
+        return Ok(());
     }
-    let mut pages =
-        std::collections::HashMap::<(bool, String), std::collections::BTreeSet<u32>>::new();
+    // Each candidate block's edge, page and lines, with whether each line
+    // lies in the band. When the block's lines do not match the paragraph's
+    // printed lines one to one (two printed lines joined into one), its lines
+    // count as in the band only if all printed lines were.
     let candidates: Vec<_> = blocks
         .iter()
         .enumerate()
         .filter_map(|(i, b)| {
-            let top = *edges.get(&b.id)?;
-            let key = (top, furniture_key(b)?);
-            pages.entry(key.clone()).or_default().insert(b.source.page?);
-            Some((i, key))
+            let edge = *edges.get(&b.id)?;
+            let lines: Vec<String> = block_lines(b)?.into_iter().map(str::to_owned).collect();
+            let in_band = |k: usize| k < 64 && edge.strict >> k & 1 == 1;
+            let all = (0..edge.lines).all(in_band);
+            let strict: Vec<bool> = (0..lines.len())
+                .map(|k| {
+                    if lines.len() == edge.lines {
+                        in_band(k)
+                    } else {
+                        all
+                    }
+                })
+                .collect();
+            Some((i, edge, b.source.page?, lines, strict))
         })
         .collect();
-    for (i, key) in candidates {
-        if pages[&key].len() >= FURNITURE_PAGES {
-            blocks[i].furniture = Some(if key.0 {
-                crate::Furniture::PageHeader
-            } else {
-                crate::Furniture::PageFooter
-            });
+    // Pages on which each line occurs in an edge block, per edge: band lines
+    // by number-free key, all lines by exact key. Glued paragraphs are mostly
+    // body text and do not count.
+    let mut pages = HashMap::<(bool, bool, String), BTreeSet<u32>>::new();
+    for (_, edge, page, lines, strict) in &candidates {
+        if edge.kind == EdgeKind::Glued {
+            continue;
+        }
+        for (line, &strict) in lines.iter().zip(strict) {
+            for exact in [true, false] {
+                if exact || strict {
+                    pages
+                        .entry((edge.top, exact, furniture_key(line, exact)))
+                        .or_default()
+                        .insert(*page);
+                }
+            }
         }
     }
+    let recurs = |top: bool, line: &str, strict: bool| {
+        let key = (top, !strict, furniture_key(line, !strict));
+        !key.2.is_empty() && pages.get(&key).is_some_and(|p| p.len() >= FURNITURE_PAGES)
+    };
+    // How many lines of each candidate, counted from the edge, are furniture.
+    let mut runs: Vec<usize> = candidates
+        .iter()
+        .map(|(_, edge, _, lines, strict)| {
+            let recurs = |k: &usize| recurs(edge.top, &lines[*k], strict[*k]);
+            if edge.top {
+                (0..lines.len()).take_while(recurs).count()
+            } else {
+                (0..lines.len()).rev().take_while(recurs).count()
+            }
+        })
+        .collect();
+    // Chained blocks, nearest the edge first.
+    let mut chained: Vec<usize> = (0..candidates.len())
+        .filter(|&c| candidates[c].1.kind == EdgeKind::Chained)
+        .collect();
+    chained.sort_by(|&a, &b| candidates[a].1.depth.total_cmp(&candidates[b].1.depth));
+    // Candidates follow page order, so each page's candidates are one range.
+    let mut on_page = HashMap::<u32, std::ops::Range<usize>>::new();
+    for (c, (_, _, page, ..)) in candidates.iter().enumerate() {
+        on_page.entry(*page).or_insert(c..c).end = c + 1;
+    }
+    for c in chained {
+        let (_, edge, page, ..) = &candidates[c];
+        let nearer_furniture = on_page[page].clone().all(|o| {
+            let (_, other, other_page, lines, _) = &candidates[o];
+            o == c
+                || other_page != page
+                || other.top != edge.top
+                || other.depth >= edge.depth
+                || runs[o] == lines.len()
+        });
+        if !nearer_furniture {
+            runs[c] = 0;
+        }
+    }
+    // Lines may be split off a block only where they also make up whole
+    // furniture blocks elsewhere: a running header set close to the body on
+    // some pages stands apart on others, while a body line that happens to
+    // recur at the page bottom never does.
+    let mut whole = std::collections::HashSet::new();
+    for (c, (_, edge, _, lines, strict)) in candidates.iter().enumerate() {
+        if runs[c] == lines.len() {
+            for (line, &strict) in lines.iter().zip(strict) {
+                whole.insert((edge.top, !strict, furniture_key(line, !strict)));
+            }
+        }
+    }
+    for (c, (_, edge, _, lines, strict)) in candidates.iter().enumerate() {
+        if runs[c] < lines.len() {
+            let confirmed = |k: &usize| {
+                whole.contains(&(
+                    edge.top,
+                    !strict[*k],
+                    furniture_key(&lines[*k], !strict[*k]),
+                ))
+            };
+            runs[c] = if edge.top {
+                (0..runs[c]).take_while(confirmed).count()
+            } else {
+                (lines.len() - runs[c]..lines.len())
+                    .rev()
+                    .take_while(confirmed)
+                    .count()
+            };
+        }
+    }
+    let furniture = |top: bool| {
+        if top {
+            crate::Furniture::PageHeader
+        } else {
+            crate::Furniture::PageFooter
+        }
+    };
+    // Apply from the end so that indices stay valid across splits.
+    let mut split = false;
+    for (c, (i, edge, _, lines, _)) in candidates.iter().enumerate().rev() {
+        let n = runs[c];
+        if n == 0 {
+            continue;
+        }
+        if n == lines.len() {
+            blocks[*i].furniture = Some(furniture(edge.top));
+            continue;
+        }
+        let at = if edge.top { n } else { lines.len() - n };
+        let (first, second) = (lines[..at].join("\n"), lines[at..].join("\n"));
+        let mut rest = ctx.block(
+            BlockContent::Paragraph {
+                inlines: vec![crate::Inline::text(second)],
+            },
+            blocks[*i].source.clone(),
+        )?;
+        let mut head = blocks[*i].clone();
+        head.content = BlockContent::Paragraph {
+            inlines: vec![crate::Inline::text(first)],
+        };
+        if edge.top {
+            head.furniture = Some(furniture(true));
+        } else {
+            rest.furniture = Some(furniture(false));
+        }
+        blocks[*i] = head;
+        blocks.insert(i + 1, rest);
+        split = true;
+    }
+    // A split block takes a new ID. Reassign the same IDs in reading order so
+    // they stay ascending.
+    if split {
+        let mut ids: Vec<usize> = blocks
+            .iter()
+            .filter_map(|b| b.id.strip_prefix('b')?.parse().ok())
+            .collect();
+        if ids.len() == blocks.len() {
+            ids.sort_unstable();
+            for (b, id) in blocks.iter_mut().zip(ids) {
+                b.id = crate::block_id(id);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn load(
@@ -461,7 +630,7 @@ pub fn parse(bytes: &[u8], ctx: &mut Context<'_>) -> Result<Vec<Block>, Error> {
         });
     }
     ctx.pdf_inspection = Some(inspection::report(inspections));
-    mark_furniture(&mut blocks, &edges);
+    mark_furniture(&mut blocks, &edges, ctx)?;
     Ok(blocks)
 }
 
@@ -490,11 +659,34 @@ mod tests {
     }
 
     #[test]
-    fn furniture_keys_ignore_page_numbers_spacing_and_fragment_order() {
-        let key = |text| furniture_key(&paragraph(text));
-        assert_eq!(key("FINAL SAP\n- 9 -"), key("- 13 -\nFINAL  SAP"));
-        assert_eq!(key("Document Page 5"), Some("Document Page #".into()));
-        assert_ne!(key("Section A"), key("Section B"));
-        assert_eq!(key(" \n "), None);
+    fn furniture_keys_ignore_page_numbers_unless_exact() {
+        assert_eq!(furniture_key("Document  Page 5", false), "Document Page #");
+        assert_eq!(furniture_key("- 13 -", false), "- # -");
+        assert_eq!(furniture_key("Page iii", false), "Page #");
+        assert_eq!(furniture_key("Page XIV of 40", false), "Page # of #");
+        assert_eq!(furniture_key("Page iii", true), "Page iii");
+        assert_eq!(furniture_key("Version  1.2", true), "Version 1.2");
+        assert_eq!(furniture_key(" ", false), "");
+    }
+
+    #[test]
+    fn roman_numerals_are_page_numbers_but_words_are_not() {
+        for numeral in ["i", "iv", "ix", "xiv", "xxxix", "V", "XII"] {
+            assert!(roman(numeral), "{numeral}");
+        }
+        for word in ["mix", "civil", "dim", "Iv", "xl", "xxxx", "", "vv"] {
+            assert!(!roman(word), "{word}");
+        }
+    }
+
+    #[test]
+    fn block_lines_read_only_plain_text() {
+        let lines = |b: &Block| block_lines(b).map(|l| l.join("|"));
+        assert_eq!(lines(&paragraph("A\nB")), Some("A|B".into()));
+        let mut linked = paragraph("A");
+        linked.content = BlockContent::Paragraph {
+            inlines: vec![crate::Inline::text("A"), crate::Inline::text("B")],
+        };
+        assert_eq!(lines(&linked), None);
     }
 }

@@ -1236,34 +1236,64 @@ fn continues_column(lines: &[Line], order: &[usize], pos: usize) -> bool {
         && aligned(b, &lines[order[pos + 1]])
 }
 
-// Candidate page furniture: paragraphs whose lines all lie in the same outer
-// page band. Each such paragraph gets its own piece; repetition across pages
-// is checked later. Besides ordinary paragraph breaks, a font-size change next
-// to band text separates it, so a small footer cannot extend the body
-// paragraph above it. Returns the band (top = `true`) and paragraph start.
+/// How a page-edge paragraph relates to the page margin.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum EdgeKind {
+    /// Its outermost line lies in the margin band.
+    Anchored,
+    /// It lies just inside the band, with only anchored or chained text
+    /// between it and the edge (a confidentiality line above the page
+    /// number). It counts as furniture only when that text is furniture too.
+    Chained,
+    /// It starts in the band but runs on into the body, as when a running
+    /// header is set too close to the first body line to stand apart.
+    Glued,
+}
+
+/// A page-edge paragraph: the edge (top = `true`), how it sits there, the
+/// distance of its outermost line from the edge, its number of lines, and
+/// which of the first 64 of them lie in the band itself.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) struct Edge {
+    pub(super) top: bool,
+    pub(super) kind: EdgeKind,
+    pub(super) depth: f64,
+    pub(super) lines: usize,
+    pub(super) strict: u64,
+}
+
+// Candidate page furniture: paragraphs at the top or bottom page edge. Each
+// such paragraph gets its own piece; repetition across pages is checked later.
+// Besides ordinary paragraph breaks, a font-size change next to band text
+// separates it, so a small footer cannot extend the body paragraph above it.
+// Returns each paragraph's edge and start.
 fn page_edges(
     lines: &[Line],
     order: &[usize],
     levels: &[u8],
     [_, bottom, _, top]: [f64; 4],
-) -> Vec<Option<(bool, usize)>> {
+) -> Vec<Option<(Edge, usize)>> {
     // Running headers and footers sit in the page margins, within an inch of
     // the edge (less on small pages). Body text normally starts further in.
+    // A multi-line header can reach half as far again.
     let band = ((top - bottom) * 0.12).min(72.);
-    let candidates: Vec<_> = order
+    let reach = band * 1.5;
+    // The edge a line lies near, and whether it lies in the band itself.
+    let zone = |l: &Line| {
+        if l.table.is_some() || l.complete_field {
+            None
+        } else if l.y > top - reach {
+            Some((true, l.y > top - band))
+        } else if l.y < bottom + reach {
+            Some((false, l.y < bottom + band))
+        } else {
+            None
+        }
+    };
+    let zones: Vec<_> = order.iter().map(|&i| zone(&lines[i])).collect();
+    let candidates: Vec<_> = zones
         .iter()
-        .map(|&i| {
-            let l = &lines[i];
-            if l.table.is_some() || l.complete_field {
-                None
-            } else if l.y > top - band {
-                Some(true)
-            } else if l.y < bottom + band {
-                Some(false)
-            } else {
-                None
-            }
-        })
+        .map(|z| z.and_then(|(top, strict)| strict.then_some(top)))
         .collect();
     let separated = |pos: usize| {
         let (a, b) = (order[pos - 1], order[pos]);
@@ -1277,19 +1307,103 @@ fn page_edges(
             || ((candidates[pos - 1].is_some() || candidates[pos].is_some())
                 && (p.em - l.em).abs() > p.em.max(l.em) * 0.15)
     };
+    // Distance of a line from the given edge.
+    let depth = |pos: usize, top_edge: bool| {
+        let y = lines[order[pos]].y;
+        if top_edge {
+            top - y
+        } else {
+            y - bottom
+        }
+    };
+    let edge = |side: bool, kind: EdgeKind, start: usize, end: usize| Edge {
+        top: side,
+        kind,
+        depth: (start..end)
+            .map(|pos| depth(pos, side))
+            .fold(f64::INFINITY, f64::min),
+        lines: end - start,
+        strict: (start..end).take(64).enumerate().fold(0, |mask, (k, pos)| {
+            if zones[pos] == Some((side, true)) {
+                mask | 1 << k
+            } else {
+                mask
+            }
+        }),
+    };
     let mut edges = vec![None; order.len()];
+    // Paragraphs lying wholly near one edge whose outermost line is not in
+    // the band: (edge, start, end, outermost depth).
+    let mut inner = Vec::new();
     let mut start = 0;
     while start < order.len() {
         let mut end = start + 1;
         while end < order.len() && !separated(end) {
             end += 1;
         }
-        if let Some(top) = candidates[start] {
-            if candidates[start..end].iter().all(|c| *c == Some(top)) {
-                edges[start..end].fill(Some((top, start)));
+        let here = &zones[start..end];
+        if let Some((side, _)) = here[0] {
+            if here.iter().all(|z| z.is_some_and(|(s, _)| s == side)) {
+                let outer = (start..end)
+                    .min_by(|&a, &b| depth(a, side).total_cmp(&depth(b, side)))
+                    .unwrap();
+                if zones[outer].is_some_and(|(_, strict)| strict) {
+                    let edge = edge(side, EdgeKind::Anchored, start, end);
+                    edges[start..end].fill(Some((edge, start)));
+                } else {
+                    inner.push((side, start, end, depth(outer, side)));
+                }
+            }
+        }
+        // A paragraph that starts (at the top) or ends (at the bottom) in the
+        // band and runs on into the body.
+        let glued = if candidates[start] == Some(true) {
+            Some(true)
+        } else if candidates[end - 1] == Some(false) {
+            Some(false)
+        } else {
+            None
+        };
+        if let Some(side) = glued {
+            if edges[start].is_none() && end - start > 1 && here.iter().any(Option::is_none) {
+                let edge = edge(side, EdgeKind::Glued, start, end);
+                edges[start..end].fill(Some((edge, start)));
             }
         }
         start = end;
+    }
+    // Walk outward-in from each edge that has an anchored paragraph: an inner
+    // paragraph chains on while every line nearer the edge than its own
+    // outermost line belongs to an anchored or chained paragraph.
+    for side in [true, false] {
+        let anchored = |e: &Option<(Edge, usize)>| {
+            e.is_some_and(|(e, _)| e.top == side && e.kind == EdgeKind::Anchored)
+        };
+        if !edges.iter().any(anchored) {
+            continue;
+        }
+        let mut near: Vec<usize> = (0..order.len())
+            .filter(|&pos| depth(pos, side) <= reach)
+            .collect();
+        near.sort_by(|&a, &b| depth(a, side).total_cmp(&depth(b, side)));
+        let mut paragraphs: Vec<_> = inner.iter().filter(|p| p.0 == side).collect();
+        paragraphs.sort_by(|a, b| a.3.total_cmp(&b.3));
+        let mut next = 0;
+        for &(_, start, end, outer) in paragraphs {
+            // Every line nearer the edge must already be furniture.
+            while next < near.len() && depth(near[next], side) < outer {
+                if edges[near[next]].is_none_or(|(e, _)| e.top != side || e.kind == EdgeKind::Glued)
+                {
+                    break;
+                }
+                next += 1;
+            }
+            if next < near.len() && depth(near[next], side) < outer {
+                break;
+            }
+            let edge = edge(side, EdgeKind::Chained, start, end);
+            edges[start..end].fill(Some((edge, start)));
+        }
     }
     edges
 }
@@ -1343,13 +1457,12 @@ fn strip_soft_hyphen(out: &mut String) {
 pub(super) enum Piece {
     CalloutStart,
     Text(String),
-    /// Text at the top (`true`) or bottom page edge that already stands apart
-    /// from the body. A document-level pass decides whether it repeats as a
-    /// running header or footer.
-    Edge(bool, String),
+    /// A paragraph at the top or bottom page edge. A document-level pass
+    /// decides whether it repeats as a running header or footer.
+    Edge(Edge, String),
     /// A heading, and the page edge it sits at when it is a furniture
     /// candidate (running titles are sometimes styled like headings).
-    Heading(u8, String, Option<bool>),
+    Heading(u8, String, Option<Edge>),
     Table(usize),
 }
 
@@ -1677,13 +1790,15 @@ fn arrange_impl(
         Some(bbox) if infer_headings => page_edges(&lines, &order, &levels, bbox),
         _ => vec![None; order.len()],
     };
+    let band_side =
+        |edge: Option<Edge>| edge.filter(|e| e.kind != EdgeKind::Chained).map(|e| e.top);
     // The page-edge paragraph, if any, that the text in `out` belongs to.
     let mut out_edge = None;
-    let flush = |out: &mut String, edge: Option<(bool, usize)>, pieces: &mut Vec<Piece>| {
+    let flush = |out: &mut String, edge: Option<(Edge, usize)>, pieces: &mut Vec<Piece>| {
         if !out.is_empty() {
             let text = std::mem::take(out);
             pieces.push(match edge {
-                Some((top, _)) => Piece::Edge(top, text),
+                Some((edge, _)) => Piece::Edge(edge, text),
                 None => Piece::Text(text),
             });
         }
@@ -1708,11 +1823,19 @@ fn arrange_impl(
                     && p.y - l.y > l.em * 0.5
                     && p.y - l.y < l.em * 1.65
             });
-            let edge = edges[pos].map(|(top, _)| top);
+            let edge = edges[pos].map(|(edge, _)| edge);
             match pieces.last_mut() {
-                Some(Piece::Heading(_, text, previous)) if joins && *previous == edge => {
+                // Wrapped heading lines join unless one lies in a margin band
+                // and the other does not. A heading that joins a line
+                // further in is body text, not a chained edge line.
+                Some(Piece::Heading(_, text, previous))
+                    if joins && band_side(*previous) == band_side(edge) =>
+                {
                     text.push(' ');
                     text.push_str(&l.text);
+                    if previous.map(|e| e.kind) != edge.map(|e| e.kind) {
+                        *previous = None;
+                    }
                 }
                 _ => pieces.push(Piece::Heading(levels[i], l.text.clone(), edge)),
             }

@@ -428,3 +428,212 @@ fn hyphen_joins_require_the_continuation_line_below() {
         .collect();
     assert!(joined.contains("Mild-Moderate in most"), "{joined}");
 }
+
+/// Each page's blocks as (page, furniture, text).
+fn furniture_blocks(bytes: &[u8]) -> Vec<(u32, Option<Furniture>, String)> {
+    parse(bytes)
+        .document
+        .blocks
+        .iter()
+        .filter_map(|b| Some((b.source.page?, b.furniture, block_text(b)?)))
+        .collect()
+}
+
+/// A body paragraph between the page margins.
+const BODY: &str = "BT /F1 10 Tf 1 0 0 1 72 640 Tm (The study enrols adults with the condition.) Tj
+     0 -12 Td (Eligibility is confirmed at the screening visit.) Tj ET";
+
+#[test]
+fn a_multi_line_header_reaching_past_the_band_is_furniture() {
+    // A sponsor header of two lines: the first within an inch of the top
+    // edge, the second just below it (one public SAP's "Novartis / For
+    // business use only / Page 3" over "SAP Amendment 1 / CFGF401X2101").
+    let page = |n: usize| {
+        format!(
+            "BT /F1 10 Tf 1 0 0 1 72 731 Tm (Sponsor) Tj 1 0 0 1 480 731 Tm (Page {n}) Tj
+             1 0 0 1 72 718 Tm (SAP Amendment 1) Tj ET {BODY}"
+        )
+    };
+    let blocks = furniture_blocks(&courier((1..=4).map(page).collect()));
+    for n in 1..=4 {
+        assert!(
+            blocks.contains(&(
+                n,
+                Some(Furniture::PageHeader),
+                format!("Sponsor\nPage {n}\nSAP Amendment 1")
+            )),
+            "{blocks:#?}"
+        );
+    }
+    assert!(
+        blocks
+            .iter()
+            .filter(|(_, _, t)| t.contains("study enrols"))
+            .all(|(_, f, _)| f.is_none()),
+        "{blocks:#?}"
+    );
+}
+
+#[test]
+fn a_confidentiality_line_above_the_page_number_chains_onto_the_footer() {
+    let page = |n: usize| {
+        format!(
+            "{BODY} BT /F1 10 Tf 1 0 0 1 250 82 Tm (SPONSOR CONFIDENTIAL) Tj ET
+             BT /F1 10 Tf 1 0 0 1 270 40 Tm (Page {n} of 4) Tj ET"
+        )
+    };
+    let blocks = furniture_blocks(&courier((1..=4).map(page).collect()));
+    for n in 1..=4 {
+        for text in ["SPONSOR CONFIDENTIAL".to_string(), format!("Page {n} of 4")] {
+            assert!(
+                blocks.contains(&(n, Some(Furniture::PageFooter), text)),
+                "{blocks:#?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn repeated_text_under_a_heading_at_the_page_top_is_not_furniture() {
+    // "Not applicable." repeats just inside the band, but under section
+    // text that differs on every page: it is body text, not a running line.
+    let titles = [
+        "Interim analyses",
+        "Missing data handling",
+        "Subgroup summaries",
+        "Sensitivity analyses",
+    ];
+    let page = |n: usize| {
+        format!(
+            "BT /F1 10 Tf 1 0 0 1 72 735 Tm ({}) Tj ET
+             BT /F1 10 Tf 1 0 0 1 72 700 Tm (Not applicable.) Tj ET {BODY}",
+            titles[n - 1]
+        )
+    };
+    let blocks = furniture_blocks(&courier((1..=4).map(page).collect()));
+    assert!(blocks.iter().all(|(_, f, _)| f.is_none()), "{blocks:#?}");
+}
+
+#[test]
+fn a_header_set_close_to_the_first_body_line_is_split_off() {
+    // On most pages the running header stands apart from the body. On the
+    // last it is set one line above the first body line, so both read as one
+    // paragraph; the header lines are split off and the body stays whole.
+    let header = "BT /F1 10 Tf 1 0 0 1 72 745 Tm (NCI Protocol #: 10300) Tj
+                  0 -12 Td (Version Date: April 10, 2025) Tj ET";
+    let mut pages: Vec<String> = (0..3).map(|_| format!("{header} {BODY}")).collect();
+    pages.push(format!(
+        "{header} BT /F1 10 Tf 1 0 0 1 72 721 Tm (Dose delays are described in this section.) Tj
+         0 -12 Td (Doses are held for grade 3 toxicity until it resolves.) Tj
+         0 -12 Td (Treatment resumes at the next lower dose level.) Tj
+         0 -12 Td (Delays longer than four weeks end study treatment.) Tj ET"
+    ));
+    // A body paragraph that starts as high, but whose lines do not repeat,
+    // stays whole.
+    pages.push(
+        "BT /F1 10 Tf 1 0 0 1 72 745 Tm (Appendix text starts high on this page.) Tj
+         0 -12 Td (It continues for several lines below the margin band,) Tj
+         0 -12 Td (and none of these lines repeats on another page,) Tj
+         0 -12 Td (so the paragraph stays one body paragraph.) Tj ET"
+            .into(),
+    );
+    let result = parse(&courier(pages));
+    let blocks: Vec<_> = result
+        .document
+        .blocks
+        .iter()
+        .filter_map(|b| Some((b.source.page?, b.furniture, block_text(b)?)))
+        .collect();
+    let header_text = "NCI Protocol #: 10300\nVersion Date: April 10, 2025";
+    assert!(
+        blocks.contains(&(4, Some(Furniture::PageHeader), header_text.into())),
+        "{blocks:#?}"
+    );
+    assert!(
+        blocks.contains(&(
+            4,
+            None,
+            "Dose delays are described in this section.\n\
+             Doses are held for grade 3 toxicity until it resolves.\n\
+             Treatment resumes at the next lower dose level.\n\
+             Delays longer than four weeks end study treatment."
+                .into()
+        )),
+        "{blocks:#?}"
+    );
+    assert!(
+        blocks.iter().any(|(p, f, t)| *p == 5
+            && f.is_none()
+            && t.starts_with("Appendix text")
+            && t.ends_with("one body paragraph.")),
+        "{blocks:#?}"
+    );
+    // Block IDs stay unique and ascending in reading order.
+    let ids: Vec<usize> = result
+        .document
+        .blocks
+        .iter()
+        .map(|b| b.id[1..].parse().unwrap())
+        .collect();
+    assert!(ids.windows(2).all(|w| w[0] < w[1]), "{ids:?}");
+}
+
+#[test]
+fn a_body_line_inside_a_header_paragraph_stays_body() {
+    // A table caption set directly under the running header joins its
+    // paragraph. "Table 4" reads like "Table 1" with a page number, but it
+    // lies further from the edge than the band, where only exact repeats
+    // count: the header lines are split off and the caption stays body text.
+    // On the other pages the header stands alone.
+    let page = |n: usize| {
+        let caption = if n == 4 { "0 -12 Td (Table 4) Tj" } else { "" };
+        format!(
+            "BT /F1 10 Tf 1 0 0 1 400 740 Tm (Company Confidential) Tj
+             0 -12 Td (Protocol Amendment 4 Final) Tj {caption} ET {BODY}"
+        )
+    };
+    let blocks = furniture_blocks(&courier((1..=4).map(page).collect()));
+    for n in 1..=4 {
+        assert!(
+            blocks.contains(&(
+                n,
+                Some(Furniture::PageHeader),
+                "Company Confidential\nProtocol Amendment 4 Final".into()
+            )),
+            "{blocks:#?}"
+        );
+    }
+    assert!(blocks.contains(&(4, None, "Table 4".into())), "{blocks:#?}");
+}
+
+#[test]
+fn roman_page_numbers_and_split_header_lines_still_repeat() {
+    // Front matter numbered i, ii, iii; and on one page the page number is
+    // set larger, so it forms its own block apart from the version line.
+    let numbers = ["i", "ii", "iii", "iv"];
+    let page = |n: usize| {
+        let size = if n == 3 { 14 } else { 10 };
+        format!(
+            "BT /F1 {size} Tf 1 0 0 1 450 740 Tm (Page {}) Tj ET
+             BT /F1 10 Tf 1 0 0 1 72 728 Tm (Version: 1.2, Date: 19OCT2021) Tj ET {BODY}",
+            numbers[n]
+        )
+    };
+    let blocks = furniture_blocks(&courier((0..4).map(page).collect()));
+    let headers: Vec<_> = blocks
+        .iter()
+        .filter(|(_, f, _)| *f == Some(Furniture::PageHeader))
+        .map(|(p, _, t)| (*p, t.as_str()))
+        .collect();
+    assert_eq!(
+        headers,
+        [
+            (1, "Page i\nVersion: 1.2, Date: 19OCT2021"),
+            (2, "Page ii\nVersion: 1.2, Date: 19OCT2021"),
+            (3, "Page iii\nVersion: 1.2, Date: 19OCT2021"),
+            (4, "Page iv"),
+            (4, "Version: 1.2, Date: 19OCT2021"),
+        ],
+        "{blocks:#?}"
+    );
+}
