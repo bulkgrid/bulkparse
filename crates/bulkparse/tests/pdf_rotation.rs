@@ -278,3 +278,52 @@ fn running_headers_on_rotated_landscape_pages_are_furniture() {
         .iter()
         .any(|b| b.furniture.is_none() && text(b).starts_with("Body text")));
 }
+
+/// A display-space rectangle filled with `re f`, drawn in user space from its
+/// lower-left user corner: on a quarter-turned page its first side is vertical
+/// once displayed.
+fn filled(rotate: i64, x: f64, y: f64, w: f64, h: f64) -> String {
+    let (a, b) = user(rotate, x, y);
+    let (c, d) = user(rotate, x + w, y + h);
+    format!(
+        "{} {} {} {} re f ",
+        a.min(c),
+        b.min(d),
+        (a - c).abs(),
+        (b - d).abs()
+    )
+}
+
+#[test]
+fn shaded_cell_rectangles_on_a_rotated_page_still_bound_the_table() {
+    for rotate in [0, 90, 180, 270] {
+        let mut page = String::new();
+        for row in 0..3 {
+            for col in 0..3 {
+                let (x, y) = (40. + col as f64 * 140., 530. - (row + 1) as f64 * 40.);
+                page += &filled(rotate, x, y, 140., 40.);
+            }
+        }
+        let texts = [
+            (48., 505., "Item"),
+            (188., 505., "Count"),
+            (48., 465., "Linen"),
+            (188., 465., "12"),
+            (48., 425., "Cotton"),
+            (188., 425., "34"),
+        ];
+        let mut bytes = page.into_bytes();
+        bytes.extend(content(rotate, &texts, &[]));
+        let result = parse(&document(vec![bytes], Some(rotate), None));
+        let rows: [[&str; 3]; 3] = [
+            ["Item", "Count", ""],
+            ["Linen", "12", ""],
+            ["Cotton", "34", ""],
+        ];
+        let expected: Vec<Vec<Vec<String>>> = vec![rows
+            .iter()
+            .map(|r| r.iter().map(|s| s.to_string()).collect())
+            .collect()];
+        assert_eq!(tables(&result), expected, "/Rotate {rotate}");
+    }
+}
