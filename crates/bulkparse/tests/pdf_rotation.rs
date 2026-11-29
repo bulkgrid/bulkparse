@@ -327,3 +327,43 @@ fn shaded_cell_rectangles_on_a_rotated_page_still_bound_the_table() {
         assert_eq!(tables(&result), expected, "/Rotate {rotate}");
     }
 }
+
+#[test]
+fn a_null_rotation_inherits_like_an_absent_one() {
+    let mut doc = Document::load_mem(&document(vec![landscape_table(90)], None, Some(90))).unwrap();
+    let page = *doc.get_pages().values().next().unwrap();
+    doc.get_dictionary_mut(page)
+        .unwrap()
+        .set("Rotate", Object::Null);
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+    assert_eq!(tables(&parse(&bytes)), expected());
+}
+
+#[test]
+fn an_unresolvable_parent_does_not_lose_the_page() {
+    // A page whose own box is unusable never reaches its parent for the box;
+    // looking for /Rotate must not fail on the dangling parent either.
+    let mut doc = Document::load_mem(&document(
+        vec![b"BT /F1 10 Tf 1 0 0 1 30 150 Tm (Readable local text) Tj ET".to_vec()],
+        None,
+        None,
+    ))
+    .unwrap();
+    let page = *doc.get_pages().values().next().unwrap();
+    let dict = doc.get_dictionary_mut(page).unwrap();
+    dict.set("Parent", Object::Reference((999, 0)));
+    dict.set("MediaBox", vec![0.into(), 0.into(), 0.into(), 792.into()]);
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+    let result = parse(&bytes);
+    assert!(
+        result
+            .document
+            .blocks
+            .iter()
+            .any(|b| text(b).contains("Readable local text")),
+        "{:?}",
+        result.diagnostics
+    );
+}

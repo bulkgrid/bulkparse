@@ -645,7 +645,8 @@ pub(super) fn extract(
 }
 
 // The inheritable /Rotate entry in degrees clockwise, normalised to 0, 90, 180
-// or 270. Viewers ignore values that are not multiples of 90.
+// or 270. Viewers ignore values that are not multiples of 90. A null entry is
+// absent, and an ancestor that can't be resolved ends the inheritance.
 fn rotation(doc: &Document, id: ObjectId, ctx: &Context<'_>) -> Result<i64, Error> {
     let mut current = id;
     let mut seen = HashSet::new();
@@ -654,8 +655,16 @@ fn rotation(doc: &Document, id: ObjectId, ctx: &Context<'_>) -> Result<i64, Erro
         if !seen.insert(current) {
             return Err(malformed("cyclic PDF page tree"));
         }
-        let node = doc.get_dictionary(current).map_err(malformed)?;
-        if let Ok(value) = node.get(b"Rotate") {
+        let node = match doc.get_dictionary(current) {
+            Ok(node) => node,
+            Err(_) if current != id => return Ok(0),
+            Err(error) => return Err(malformed(error)),
+        };
+        if let Some(value) = node
+            .get(b"Rotate")
+            .ok()
+            .filter(|v| !matches!(object(doc, v), Ok(Object::Null)))
+        {
             let degrees = match object(doc, value) {
                 Ok(Object::Integer(n)) => *n,
                 Ok(Object::Real(n)) if n.fract() == 0. && n.abs() < 1e9 => *n as i64,
