@@ -100,7 +100,12 @@ pub(super) fn value(text: &str) -> bool {
             .and_then(|rest| rest.strip_prefix(' '))
             .and_then(|rest| rest.strip_prefix('('))
             .and_then(|rest| rest.strip_suffix(')'))
-            .is_some_and(|inner| inner.contains(['x', 'X']) && value(inner))
+            .is_some_and(|inner| {
+                inner.contains(['x', 'X'])
+                    && inner
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || "xX.,%-−+± :/".contains(c))
+            })
 }
 
 /// Text that continues a wrapped line rather than starting a new label.

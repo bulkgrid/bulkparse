@@ -555,6 +555,19 @@ fn count_placeholders_with_a_percentage_are_values() {
         ["Europe", "n (xx)", "n (xx)", "n (xx)", "n (xx)"]
     );
     assert_eq!(t.find("Sex, n (%)")[1..], ["", "", "", ""]);
+    // A bare `n (%)` column heading is a heading, not a value.
+    let (tables, text, _) = parse(
+        "
+Region                  n (%)          n (%)          n (%)
+North                   n (xx)         n (xx)         n (xx)
+South                   n (xx)         n (xx)         n (xx)
+East                    n (xx)         n (xx)         n (xx)
+West                    n (xx)         n (xx)         n (xx)
+",
+    );
+    assert_eq!(tables.len(), 1, "{text:?}");
+    assert_eq!(tables[0].header_rows, 1);
+    assert_eq!(tables[0].row(0), ["Region", "n (%)", "n (%)", "n (%)"]);
 }
 
 // Printed "not applicable" marks are cell text, not drawing, even though they
