@@ -33,7 +33,8 @@ export type Inline = {type: 'text' | 'code'; text: string}
   | {type: 'link'; url: string; children: Inline[]}
   | {type: 'image'; url: string; alt: string} | {type: 'break'};
 export interface Cell { blocks: Block[]; col_span: number; row_span: number; source: Source }
-export type Block = {id: string; source: Source} & (
+/** `furniture` marks repeated page headers/footers (PDF); absent on body blocks. */
+export type Block = {id: string; source: Source; furniture?: 'page_header' | 'page_footer'} & (
   {type: 'paragraph'; inlines: Inline[]} | {type: 'heading'; level: number; inlines: Inline[]}
   | {type: 'code'; language: string; text: string} | {type: 'quote'; blocks: Block[]}
   | {type: 'list'; start: number | null; items: Block[][]}

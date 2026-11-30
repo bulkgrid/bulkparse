@@ -4,6 +4,7 @@ fn block(content: BlockContent) -> Block {
     Block {
         id: String::new(),
         source: Source::default(),
+        furniture: None,
         content,
     }
 }

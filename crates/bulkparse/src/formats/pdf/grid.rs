@@ -129,6 +129,11 @@ pub(super) fn open_sides(
     ctx: &mut Context<'_>,
 ) -> Result<Vec<Table>, Error> {
     let mut out = Vec::new();
+    let stroked: Vec<Rule> = rules
+        .iter()
+        .copied()
+        .filter(|r| !r.vertical && !r.background)
+        .collect();
     for top in rules.iter().filter(|r| !r.vertical && !r.background) {
         ctx.node()?;
         let mut hs: Vec<_> = rules
@@ -298,7 +303,7 @@ pub(super) fn open_sides(
         }
         let upper = hs.iter().map(|h| h.y).fold(top.y, f64::max);
         if let Some(table) = candidate(
-            glyphs, &hs, &vs, used, released, top.left, top.right, bottom, upper, ctx,
+            glyphs, &hs, &vs, &stroked, used, released, top.left, top.right, bottom, upper, ctx,
         )? {
             out.push(table);
         }
@@ -306,13 +311,21 @@ pub(super) fn open_sides(
     Ok(out)
 }
 
+/// `stroked` are the page's rules before fills were joined into the grid
+/// edges: they show which row edges are drawn lines (heading rows).
 pub(super) fn extract(
     glyphs: &[Glyph],
     rules: &[Rule],
+    stroked: &[Rule],
     used: &mut [bool],
     released: &mut [bool],
     ctx: &mut Context<'_>,
 ) -> Result<Vec<Table>, Error> {
+    let stroked: Vec<Rule> = stroked
+        .iter()
+        .copied()
+        .filter(|r| !r.vertical && !r.background)
+        .collect();
     let ink: Vec<_> = glyphs
         .iter()
         .filter(|g| g.rotation == 0 && !g.text.trim().is_empty())
@@ -388,6 +401,7 @@ pub(super) fn extract(
                 glyphs,
                 &horizontal,
                 &enclosing,
+                &stroked,
                 used,
                 released,
                 top.left,
@@ -409,6 +423,7 @@ fn candidate(
     glyphs: &[Glyph],
     horizontal: &[Rule],
     vertical: &[Rule],
+    stroked: &[Rule],
     used: &mut [bool],
     released: &mut [bool],
     left: f64,
@@ -498,6 +513,15 @@ fn candidate(
             y: snap(r.y, &x_pairs),
             left: snap(r.left, &y_pairs),
             right: snap(r.right, &y_pairs),
+            ..*r
+        })
+        .collect();
+    let stroked: Vec<_> = stroked
+        .iter()
+        .map(|r| Rule {
+            y: snap(r.y, &y_pairs),
+            left: snap(r.left, &x_pairs),
+            right: snap(r.right, &x_pairs),
             ..*r
         })
         .collect();
@@ -813,6 +837,26 @@ fn candidate(
     {
         last -= 1;
     }
+    // Per row: bold and all text glyphs, and the drawn lines along its top
+    // edge.
+    let facts: Vec<RowFacts> = (first..last)
+        .map(|r| {
+            let mut f = RowFacts {
+                ruled: r > first && covered(&stroked, ys[r], xs[0], xs[nc]),
+                divided: r > first && (0..nc).any(|c| covered(&stroked, ys[r], xs[c], xs[c + 1])),
+                ..RowFacts::default()
+            };
+            for g in ids.iter().map(|&i| &glyphs[i]) {
+                if g.text.trim().is_empty() || g.y >= ys[r] || g.y <= ys[r + 1] {
+                    continue;
+                }
+                f.bold += usize::from(g.bold);
+                f.text += 1;
+            }
+            f
+        })
+        .collect();
+    let header_rows = heading_rows(&rows[first..last], &facts);
     let top = ys[first];
     let bottom = ys[last];
     let rows = rows.drain(first..last).collect();
@@ -821,6 +865,7 @@ fn candidate(
         released[i] = glyphs[i].y <= bottom || glyphs[i].y >= top;
     }
     Ok(Some(Table {
+        header_rows,
         left,
         right,
         top,
@@ -828,6 +873,92 @@ fn candidate(
         em,
         rows,
     }))
+}
+
+/// What the layout shows about one grid row.
+#[derive(Default)]
+struct RowFacts {
+    /// Bold and all text glyphs in the row.
+    bold: usize,
+    text: usize,
+    /// A drawn line along its top edge across the whole grid.
+    ruled: bool,
+    /// A drawn line along its top edge across at least one cell.
+    divided: bool,
+}
+
+/// Leading rows that the layout marks as column headings, or 0. Either:
+/// - a bold band: up to three leading rows at least 90% bold over at least
+///   two text rows, two thirds of them less than half bold; or, without one,
+/// - a ruled band: a line drawn across the grid within the first eight rows,
+///   with no partial line dividing the rows above it except under a heading
+///   spanning several columns, and at least two rows
+///   holding values below it before any drawn division (a table shell with
+///   lines only at the top, under the headings and at the bottom).
+///
+/// The heading rows hold no values or fill-in blanks (`____`, a form
+/// prompt), one of them has two or more filled cells, none of their cells
+/// reaches into the rows below, and none after a row of headings is a lone
+/// group label.
+fn heading_rows(rows: &[Vec<Cell>], facts: &[RowFacts]) -> usize {
+    let n = rows.len();
+    let columns = rows
+        .iter()
+        .flatten()
+        .map(|c| c.column + c.col_span as usize)
+        .max()
+        .unwrap_or(0);
+    if columns < 2 || n < 3 {
+        return 0;
+    }
+    let value = |row: &[Cell]| row.iter().any(|c| super::whitespace_table::value(&c.text));
+    let filled = |row: &[Cell]| row.iter().filter(|c| !c.text.trim().is_empty()).count();
+    let heading = |k: usize| {
+        k >= 1
+            && n - k >= 2
+            && rows[..k]
+                .iter()
+                .all(|r| !value(r) && !r.iter().any(|c| c.text.contains("___")))
+            && rows[..k].iter().any(|r| filled(r) >= 2)
+            && rows[..k]
+                .iter()
+                .enumerate()
+                .all(|(r, row)| row.iter().all(|c| r + c.row_span as usize <= k))
+    };
+    // A single filled cell under column headings is a group label, not a
+    // heading: a bold band ends before it, and a ruled band cannot hold it.
+    let group = |r: usize| filled(&rows[r]) == 1 && rows[..r].iter().any(|row| filled(row) >= 2);
+    let mostly = |bold: usize, text: usize| text > 0 && bold * 10 >= text * 9;
+    let k = (0..n.min(3))
+        .take_while(|&r| mostly(facts[r].bold, facts[r].text) && !group(r))
+        .count();
+    let body: Vec<&RowFacts> = facts[k..].iter().filter(|f| f.text > 0).collect();
+    let plain = body.iter().filter(|f| f.bold * 2 < f.text).count();
+    if body.len() >= 2 && plain * 3 >= body.len() * 2 && heading(k) {
+        return k;
+    }
+    // Lines with only empty rows below them (a fill reaching past the bottom
+    // line) are not inside the table.
+    let end = rows
+        .iter()
+        .rposition(|r| filled(r) > 0)
+        .map_or(0, |e| e + 1);
+    (1..end.min(9))
+        .rev()
+        .filter(|&k| facts[k].ruled)
+        .find(|&k| {
+            let next = (k + 1..end).find(|&r| facts[r].divided).unwrap_or(end);
+            next - k >= 2
+                && (1..k).all(|r| {
+                    facts[r].ruled
+                        || !facts[r].divided
+                        || rows[r - 1].iter().any(|c| c.col_span > 1)
+                })
+                && heading(k)
+                && !(0..k).any(group)
+                && rows[k..next].iter().any(|r| value(r))
+        })
+        .unwrap_or(0)
 }
 
 // A filled header band and stroked body can be found in different passes.
@@ -877,6 +1008,7 @@ mod tests {
 
     fn table(top: f64, bottom: f64, nc: usize) -> Table {
         Table {
+            header_rows: 0,
             left: 40.,
             right: 400.,
             top,

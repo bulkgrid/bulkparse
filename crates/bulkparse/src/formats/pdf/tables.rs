@@ -9,6 +9,10 @@ pub(super) struct Table {
     pub bottom: f64,
     pub em: f64,
     pub rows: Vec<Vec<Cell>>,
+    /// Leading rows that are column headings. Only set from layout evidence
+    /// (headings aligned above whitespace columns, or a bold or ruled-off
+    /// heading band in a grid); otherwise 0.
+    pub header_rows: usize,
 }
 
 pub(super) struct Cell {
@@ -344,6 +348,7 @@ fn borderless(
         }
         let all: Vec<_> = selected.iter().flatten().copied().collect();
         tables.push(Table {
+            header_rows: 0,
             left: all
                 .iter()
                 .map(|&i| glyphs[i].x)
@@ -388,6 +393,7 @@ pub(super) fn extract(
     tables.extend(super::grid::extract(
         glyphs,
         &rules,
+        &rules,
         &mut used,
         &mut released,
         ctx,
@@ -405,6 +411,7 @@ pub(super) fn extract(
     tables.extend(super::grid::extract(
         glyphs,
         &joined,
+        &rules,
         &mut used,
         &mut released,
         ctx,
@@ -695,6 +702,7 @@ pub(super) fn extract(
                 used[i] = true;
             }
             tables.push(Table {
+                header_rows: 0,
                 left: first.left,
                 right: first.right,
                 top: bands[0],
@@ -705,6 +713,7 @@ pub(super) fn extract(
         }
     }
     tables.extend(borderless(glyphs, &mut used, ctx)?);
+    tables.extend(super::whitespace_table::extract(glyphs, &mut used, ctx)?);
     // Captions and notes are excluded from all table detectors, then released
     // for ordinary text emission so that their contents remain available.
     for (claimed, prose) in used.iter_mut().zip(released) {
