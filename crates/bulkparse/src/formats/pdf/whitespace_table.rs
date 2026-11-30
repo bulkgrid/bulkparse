@@ -714,7 +714,7 @@ fn headings(
         columns.centre(&parts, &stacked, &mut ranges, em);
         // The only heading over a rule that spans value columns heads those
         // columns: the rule is drawn under exactly the group it names.
-        let under_rules = under.clone();
+        let mut placed = vec![false; parts.len()];
         for rule in under {
             let inside: Vec<usize> = (0..parts.len())
                 .filter(|&k| rule.left <= parts[k].left && parts[k].right <= rule.right)
@@ -722,53 +722,65 @@ fn headings(
             if let ([k], Some((a, b))) = (&inside[..], columns.covered(rule, em)) {
                 if a > 0 && b > a {
                     ranges[*k] = (a, b);
+                    placed[*k] = true;
                 }
             }
         }
         // Two left-aligned headings run together across a single space read
-        // as one fragment over two columns. Evidence: one of its later words
-        // starts where a heading on the line below starts, and either a
-        // heading on the line above starts there too (a column edge runs
-        // through it) or it is not centred over its columns, as a group
-        // heading is. Such a line is left as text. A heading that is not
-        // centred and starts where a heading below starts is the first line
-        // of that wrapped heading: it keeps the columns it covers rather than
-        // widening. Headings placed by an underline are exempt.
-        if let Some((lower, _, below_parts)) = found.last() {
-            let lower: Vec<&Fragment> = below_parts
+        // as one fragment over two columns. Evidence is a column edge at one
+        // of its later words: where a heading on the line below starts (the
+        // body's columns, below the lowest heading line), with a heading on
+        // the line above starting there too or the fragment not centred over
+        // its columns as a group heading is; or where headings on both lines
+        // above start. Such a line is left as text. A heading that is not
+        // centred and starts at an edge below is the first line of a wrapped
+        // heading: it keeps the columns it covers rather than widening.
+        // Headings placed by an underline are exempt.
+        let lower: Vec<f64> = match found.last() {
+            Some((lower, _, below_parts)) => below_parts
                 .iter()
-                .map(|&(p, _)| &rows[*lower].parts[p])
-                .collect();
-            let upper: &[Fragment] =
-                if r > 0 && !taken[r - 1] && rows[r - 1].y - row.y <= em * HEADER_GAP {
-                    &rows[r - 1].parts
-                } else {
-                    &[]
-                };
-            let at = |x: f64, q: &Fragment| (q.left - x).abs() <= em * 0.5;
-            let mut joined = false;
-            for (k, p) in parts.iter().enumerate() {
-                if under_rules
-                    .iter()
-                    .any(|u| u.left <= p.left && p.right <= u.right)
-                {
-                    continue;
-                }
-                let centred = ((p.left + p.right) / 2. - columns.middle(ranges[k])).abs() <= em;
-                if p.starts.iter().any(|&s| {
-                    lower.iter().any(|q| at(s, q))
-                        && (!centred || upper.iter().any(|u| !drawing(u) && at(s, u)))
-                }) {
-                    joined = true;
-                    break;
-                }
-                if !centred && lower.iter().any(|q| at(p.left, q)) {
-                    ranges[k] = covered[k];
-                }
+                .map(|&(p, _)| rows[*lower].parts[p].left)
+                .collect(),
+            None => columns.spans.iter().map(|&(left, _)| left).collect(),
+        };
+        let above = |line: usize, under: usize| {
+            (line < under && !taken[line] && rows[line].y - rows[under].y <= em * HEADER_GAP)
+                .then(|| {
+                    rows[line]
+                        .parts
+                        .iter()
+                        .filter(|u| !drawing(u))
+                        .map(|u| u.left)
+                })
+                .into_iter()
+                .flatten()
+                .collect::<Vec<f64>>()
+        };
+        let upper = if r > 0 { above(r - 1, r) } else { Vec::new() };
+        let upper2 = if r > 1 && !upper.is_empty() {
+            above(r - 2, r - 1)
+        } else {
+            Vec::new()
+        };
+        let at = |x: f64, edges: &[f64]| edges.iter().any(|e| (e - x).abs() <= em * 0.5);
+        let mut joined = false;
+        for (k, p) in parts.iter().enumerate() {
+            if placed[k] {
+                continue;
             }
-            if joined {
+            let centred = ((p.left + p.right) / 2. - columns.middle(ranges[k])).abs() <= em;
+            if p.starts.iter().any(|&s| {
+                (at(s, &lower) && (!centred || at(s, &upper))) || (at(s, &upper) && at(s, &upper2))
+            }) {
+                joined = true;
                 break;
             }
+            if !centred && at(p.left, &lower) {
+                ranges[k] = covered[k];
+            }
+        }
+        if joined {
+            break;
         }
         if ranges.windows(2).any(|w| w[1].0 <= w[0].1) {
             break;

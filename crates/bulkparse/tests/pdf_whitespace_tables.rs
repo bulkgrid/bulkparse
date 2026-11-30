@@ -672,6 +672,59 @@ __________________________________________________________________________
         .any(|t| t.contains("Onset Dose/ Preferred Term/")));
 }
 
+// The same run-together labels on the lowest heading line: the column edges
+// come from the body and from the headings above.
+#[test]
+fn a_lowest_heading_line_run_together_stays_text() {
+    let art = "
+               TEAE?/      Adverse Event/
+Subject        Onset Dose/ Preferred Term/            Start Day   Stop Day
+_____________________________________________________________________________________
+###-001        XXX         XXXXXXXXXXXXXXXXXX         XX          XX
+###-002        XXX         XXXXXXXXXXXXXXXXXX         XX          XX
+###-003        XXX         XXXXXXXXXXXXXXXXXX         XX          XX
+###-004        XXX         XXXXXXXXXXXXXXXXXX         XX          XX
+";
+    let (tables, text, _) = parse(art);
+    assert_eq!(tables.len(), 1, "{text:?}");
+    let t = &tables[0];
+    assert!(
+        t.rows[..t.header_rows]
+            .iter()
+            .flatten()
+            .all(|(c, _)| !c.contains("Onset Dose/ Preferred Term/")),
+        "{:?}",
+        t.rows
+    );
+    assert!(text
+        .iter()
+        .any(|t| t.contains("Onset Dose/ Preferred Term/")));
+    // Two labels joined on the lowest line, with a column edge through them
+    // shown only by the two heading lines above.
+    let art = "
+        TEAE?/          Adverse Event/
+        Onset Dose/     Preferred Term/                 Start     Stop
+Subject SAE?            System Organ Class              Day       Day
+__________________________________________________________________________
+###-### YES/            XXXXXXXXXXXXXXXXXXXXXXXX        XX        XX
+###-### NO/             XXXXXXXXXXXXXXXXXXXXXXXX        XX        XX
+###-### YES/            XXXXXXXXXXXXXXXXXXXXXXXX        XX        XX
+###-### NO/             XXXXXXXXXXXXXXXXXXXXXXXX        XX        XX
+";
+    let (tables, text, _) = parse(art);
+    assert_eq!(tables.len(), 1, "{text:?}");
+    let t = &tables[0];
+    assert!(
+        t.rows[..t.header_rows]
+            .iter()
+            .flatten()
+            .all(|(c, _)| c != "Subject SAE?"),
+        "{:?}",
+        t.rows
+    );
+    assert!(text.iter().any(|t| t.contains("Subject SAE?")), "{text:?}");
+}
+
 #[test]
 fn bibliography_is_not_a_table() {
     assert_no_table(
