@@ -9,6 +9,9 @@ pub(super) struct Table {
     pub bottom: f64,
     pub em: f64,
     pub rows: Vec<Vec<Cell>>,
+    /// Leading rows that are column headings. Only set from layout evidence
+    /// (headings aligned above whitespace columns); otherwise 0.
+    pub header_rows: usize,
 }
 
 pub(super) struct Cell {
@@ -168,21 +171,38 @@ pub(super) fn chunks(glyphs: &[Glyph], ids: &[usize]) -> Vec<Vec<usize>> {
 }
 
 fn numeric_lines(glyphs: &[Glyph], ids: &[usize], minimum: usize) -> Vec<f64> {
+    lines_of(glyphs, ids, minimum, |part| {
+        numeric(
+            &part
+                .iter()
+                .map(|&i| glyphs[i].text.as_str())
+                .collect::<String>(),
+        )
+    })
+}
+
+/// Baselines of lines with values, placeholders (`xx.x`, `n (xx)`) included,
+/// in at least two parts and at least half of them. Parts are read as the
+/// whitespace detector reads them, with the spaces between their words.
+fn value_lines(glyphs: &[Glyph], ids: &[usize]) -> Vec<f64> {
+    lines_of(glyphs, ids, 2, |part| {
+        super::whitespace_table::part_value(glyphs, part)
+    })
+}
+
+/// Baselines of lines where at least `minimum` parts, and at least half of
+/// them, pass `test`.
+fn lines_of(
+    glyphs: &[Glyph],
+    ids: &[usize],
+    minimum: usize,
+    test: impl Fn(&[usize]) -> bool,
+) -> Vec<f64> {
     lines(glyphs, ids)
         .into_iter()
         .filter_map(|line| {
             let parts = chunks(glyphs, &line);
-            let count = parts
-                .iter()
-                .filter(|part| {
-                    numeric(
-                        &part
-                            .iter()
-                            .map(|&i| glyphs[i].text.as_str())
-                            .collect::<String>(),
-                    )
-                })
-                .count();
+            let count = parts.iter().filter(|part| test(part)).count();
             (count >= minimum && count * 2 >= parts.len()).then_some(glyphs[line[0]].y)
         })
         .collect()
@@ -344,6 +364,7 @@ fn borderless(
         }
         let all: Vec<_> = selected.iter().flatten().copied().collect();
         tables.push(Table {
+            header_rows: 0,
             left: all
                 .iter()
                 .map(|&i| glyphs[i].x)
@@ -655,6 +676,20 @@ pub(super) fn extract(
             }
             bands.extend(extra);
             bands.sort_by(|a, b| b.total_cmp(a));
+            // Lines of placeholder values (`xx.x`, `xx-xx`) in one band are
+            // rows of a table shell that the numeric anchors cannot split.
+            // Leave them to the whitespace detector rather than read the band
+            // as one row.
+            let shell_rows = value_lines(glyphs, &ids);
+            if bands.windows(2).any(|band| {
+                shell_rows
+                    .iter()
+                    .filter(|&&y| y < band[0] && y > band[1])
+                    .count()
+                    >= 3
+            }) {
+                continue;
+            }
             let nrows = bands.len() - 1;
             let ncols = cuts.len() + 1;
             let cells = nrows
@@ -695,6 +730,7 @@ pub(super) fn extract(
                 used[i] = true;
             }
             tables.push(Table {
+                header_rows: 0,
                 left: first.left,
                 right: first.right,
                 top: bands[0],
@@ -705,6 +741,7 @@ pub(super) fn extract(
         }
     }
     tables.extend(borderless(glyphs, &mut used, ctx)?);
+    tables.extend(super::whitespace_table::extract(glyphs, &mut used, ctx)?);
     // Captions and notes are excluded from all table detectors, then released
     // for ordinary text emission so that their contents remain available.
     for (claimed, prose) in used.iter_mut().zip(released) {

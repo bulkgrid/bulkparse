@@ -601,6 +601,7 @@ impl<'a> Context<'a> {
             id: block_id(id),
             content,
             source,
+            furniture: None,
         })
     }
     /// Charge a block now, materializing it only when its output row is needed.

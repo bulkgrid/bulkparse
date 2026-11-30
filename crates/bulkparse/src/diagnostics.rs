@@ -95,6 +95,7 @@ fn classify(code: &str, legacy_loss: bool) -> (Category, Evidence) {
         | "pdf_rotated_text"
         | "pdf_vertical_text"
         | "pdf_table_inferred"
+        | "pdf_table_header_inferred"
         | "pdf_ocr_layout_inferred" => (FormattingLimitation, Unverified),
 
         // The parser encountered a specific object/data that it did not extract.
