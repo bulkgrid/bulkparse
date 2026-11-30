@@ -199,17 +199,13 @@ impl Path {
                 for p in [corners[1], corners[2], corners[3], corners[0]] {
                     self.line(p);
                 }
-                if (corners[0].1 - corners[1].1).abs() < 0.25
-                    && (corners[0].0 - corners[3].0).abs() < 0.25
-                {
-                    let (left, right) = (
-                        corners[0].0.min(corners[1].0),
-                        corners[0].0.max(corners[1].0),
-                    );
-                    let (bottom, top) = (
-                        corners[0].1.min(corners[3].1),
-                        corners[0].1.max(corners[3].1),
-                    );
+                // Axis-aligned once transformed, whichever side comes first: a
+                // quarter turn (such as a page's /Rotate) makes it vertical.
+                let (a, b, d) = (corners[0], corners[1], corners[3]);
+                let close = |p: f64, q: f64| (p - q).abs() < 0.25;
+                if (close(a.1, b.1) && close(a.0, d.0)) || (close(a.0, b.0) && close(a.1, d.1)) {
+                    let (left, right) = (a.0.min(b.0).min(d.0), a.0.max(b.0).max(d.0));
+                    let (bottom, top) = (a.1.min(b.1).min(d.1), a.1.max(b.1).max(d.1));
                     if right - left > 0.5 {
                         for y in if top - bottom <= 2. {
                             vec![(top + bottom) / 2.]

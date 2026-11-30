@@ -629,6 +629,53 @@ fn shaded_cell_rectangles_join_fragmented_edges_and_keep_empty_columns() {
     assert!(table_values(&parse(&simple(&content.replace(" re f ", " re n ")))).is_empty());
 }
 
+/// A ruled grid whose 95% CI row prints an interval in one cell and, after a
+/// single space, a dash that starts exactly on the next column's edge.
+fn tight_interval_grid() -> Vec<u8> {
+    let (xs, ys) = ([40., 160., 280., 400.], [700., 680., 660., 640.]);
+    let mut content = String::from("0.5 w ");
+    for y in ys {
+        content += &format!("{} {y} m {} {y} l S ", xs[0], xs[3]);
+    }
+    for x in xs {
+        content += &format!("{x} {} m {x} {} l S ", ys[0], ys[3]);
+    }
+    // Helvetica widths: "(xx xxxx) " is 4.222 em, so at 10 pt the dash starts
+    // at 280.0, and its 0.333 em glyph lies wholly right of that edge.
+    content += "BT /F1 10 Tf ";
+    for (x, y, text) in [
+        (45., 686., "Statistic"),
+        (165., 686., "Observed"),
+        (285., 686., "Change"),
+        (45., 666., "Mean"),
+        (165., 666., "12.5"),
+        (285., 666., "-"),
+        (45., 646., "95% CI"),
+        (237.78, 646., "(xx xxxx) -"),
+    ] {
+        content += &format!("1 0 0 1 {x} {y} Tm ({text}) Tj ");
+    }
+    content += "ET";
+    let mut doc = Document::with_version("1.5");
+    let font =
+        doc.add_object(dictionary! {"Type"=>"Font","Subtype"=>"Type1","BaseFont"=>"Helvetica"});
+    finish(
+        doc,
+        dictionary! {"Font"=>dictionary!{"F1"=>font}}.into(),
+        vec![content.into_bytes()],
+    )
+}
+
+#[test]
+fn a_glyph_wholly_past_a_column_edge_belongs_to_the_next_column() {
+    let expected = vec![vec![
+        vec!["Statistic", "Observed", "Change"],
+        vec!["Mean", "12.5", "-"],
+        vec!["95% CI", "(xx xxxx)", "-"],
+    ]];
+    assert_eq!(table_values(&parse(&tight_interval_grid())), expected);
+}
+
 fn numeric_grid(sparse_rules: bool) -> String {
     let mut content = if sparse_rules {
         "40 730 m 460 730 l S 40 700 m 460 700 l S 40 600 m 460 600 l S ".to_owned()
