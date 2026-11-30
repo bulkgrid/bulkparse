@@ -22,6 +22,8 @@ struct Fragment {
     text: String,
     value: bool,
     words: usize,
+    /// Left edges of the words after the first.
+    starts: Vec<f64>,
 }
 
 impl Fragment {
@@ -111,6 +113,7 @@ fn continuation(text: &str) -> bool {
 fn fragment(glyphs: &[Glyph], ids: Vec<usize>) -> Fragment {
     let mut text = String::new();
     let mut words = 1;
+    let mut starts = Vec::new();
     for (n, &i) in ids.iter().enumerate() {
         let g = &glyphs[i];
         if n > 0 {
@@ -118,6 +121,7 @@ fn fragment(glyphs: &[Glyph], ids: Vec<usize>) -> Fragment {
             if g.x - previous.end > g.em.min(previous.em) * 0.15 {
                 text.push(' ');
                 words += 1;
+                starts.push(g.x);
             }
         }
         text.push_str(&g.text);
@@ -128,6 +132,7 @@ fn fragment(glyphs: &[Glyph], ids: Vec<usize>) -> Fragment {
         value: value(&text),
         text,
         words,
+        starts,
         ids,
     }
 }
@@ -268,6 +273,10 @@ impl Columns {
                 }
             }
         }
+    }
+    /// Middle of the ink of columns `a..=b`.
+    fn middle(&self, (a, b): (usize, usize)) -> f64 {
+        (self.spans[a].0 + self.spans[b].1) / 2.
     }
     /// Columns a heading covers: those it overlaps for at least half of their
     /// width, and always the one it overlaps most. `None` if it is not over
@@ -696,9 +705,11 @@ fn headings(
                         .any(|q| !drawing(q) && q.left < p.right && p.left < q.right)
             })
             .collect();
+        let covered = ranges.clone();
         columns.centre(&parts, &stacked, &mut ranges, em);
         // The only heading over a rule that spans value columns heads those
         // columns: the rule is drawn under exactly the group it names.
+        let under_rules = under.clone();
         for rule in under {
             let inside: Vec<usize> = (0..parts.len())
                 .filter(|&k| rule.left <= parts[k].left && parts[k].right <= rule.right)
@@ -707,6 +718,51 @@ fn headings(
                 if a > 0 && b > a {
                     ranges[*k] = (a, b);
                 }
+            }
+        }
+        // Two left-aligned headings run together across a single space read
+        // as one fragment over two columns. Evidence: one of its later words
+        // starts where a heading on the line below starts, and either a
+        // heading on the line above starts there too (a column edge runs
+        // through it) or it is not centred over its columns, as a group
+        // heading is. Such a line is left as text. A heading that is not
+        // centred and starts where a heading below starts is the first line
+        // of that wrapped heading: it keeps the columns it covers rather than
+        // widening. Headings placed by an underline are exempt.
+        if let Some((lower, _, below_parts)) = found.last() {
+            let lower: Vec<&Fragment> = below_parts
+                .iter()
+                .map(|&(p, _)| &rows[*lower].parts[p])
+                .collect();
+            let upper: &[Fragment] =
+                if r > 0 && !taken[r - 1] && rows[r - 1].y - row.y <= em * HEADER_GAP {
+                    &rows[r - 1].parts
+                } else {
+                    &[]
+                };
+            let at = |x: f64, q: &Fragment| (q.left - x).abs() <= em * 0.5;
+            let mut joined = false;
+            for (k, p) in parts.iter().enumerate() {
+                if under_rules
+                    .iter()
+                    .any(|u| u.left <= p.left && p.right <= u.right)
+                {
+                    continue;
+                }
+                let centred = ((p.left + p.right) / 2. - columns.middle(ranges[k])).abs() <= em;
+                if p.starts.iter().any(|&s| {
+                    lower.iter().any(|q| at(s, q))
+                        && (!centred || upper.iter().any(|u| !drawing(u) && at(s, u)))
+                }) {
+                    joined = true;
+                    break;
+                }
+                if !centred && lower.iter().any(|q| at(p.left, q)) {
+                    ranges[k] = covered[k];
+                }
+            }
+            if joined {
+                break;
             }
         }
         if ranges.windows(2).any(|w| w[1].0 <= w[0].1) {

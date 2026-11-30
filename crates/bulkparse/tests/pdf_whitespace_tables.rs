@@ -595,6 +595,70 @@ West                    xx (xx%)       xx (xx%)       xx (xx%)
     assert_eq!(tables[0].row(0), ["Region", "Group A", "---", "Total"]);
 }
 
+// A column heading wrapped onto three left-aligned lines heads one column,
+// even where it is wider than that column's values (a listing shell).
+#[test]
+fn a_wrapped_left_aligned_heading_keeps_its_column() {
+    let art = "
+                                          Did Subject Consume
+                       Date/Time of       Food Prior to          Was the Planned Dose
+Subject     Visit      Administration     Administration?        Administered On Site?
+________________________________________________________________________________________
+###-###     Day 1      DDMMMYYYY/HH:MM    XXX                    XXX
+            Day 8      DDMMMYYYY/HH:MM    XXX                    XXX
+###-###     Day 1      DDMMMYYYY/HH:MM    XXX                    XXX
+            Day 8      DDMMMYYYY/HH:MM    XXX                    XXX
+";
+    let (tables, text, _) = parse(art);
+    assert_eq!(tables.len(), 1, "{text:?}");
+    let t = &tables[0];
+    assert_eq!(t.header_rows, 1, "{:?}", t.rows);
+    assert_eq!(
+        t.row(0),
+        [
+            "Subject",
+            "Visit",
+            "Date/Time of Administration",
+            "Did Subject Consume Food Prior to Administration?",
+            "Was the Planned Dose Administered On Site?"
+        ]
+    );
+}
+
+// Two left-aligned headings separated by a single space read as one
+// fragment over two columns; that is not a heading spanning both.
+#[test]
+fn headings_run_together_over_two_columns_are_not_a_span() {
+    let art = "
+            TEAE?/      Adverse Event/
+            Onset Dose/ Preferred Term/                 Start     Stop
+Subject     SAE?        System Organ Class              Day       Day
+__________________________________________________________________________
+###-###     XXX         XXXXXXXXXXXXXXXXXXXXXXXX        XX        XX
+            XXX         XXXXXXXXXXXXXXXXXXXXXXXX        XX        XX
+###-###     XXX         XXXXXXXXXXXXXXXXXXXXXXXX        XX        XX
+            XXX         XXXXXXXXXXXXXXXXXXXXXXXX        XX        XX
+";
+    let (tables, text, _) = parse(art);
+    assert_eq!(tables.len(), 1, "{text:?}");
+    let t = &tables[0];
+    assert!(
+        t.rows[..t.header_rows]
+            .iter()
+            .flatten()
+            .all(|(c, span)| *span == 1 || c.is_empty()),
+        "{:?}",
+        t.rows
+    );
+    assert!(t.rows[..t.header_rows]
+        .iter()
+        .flatten()
+        .all(|(c, _)| !c.contains("Onset Dose/ Preferred Term/")));
+    assert!(text
+        .iter()
+        .any(|t| t.contains("Onset Dose/ Preferred Term/")));
+}
+
 #[test]
 fn bibliography_is_not_a_table() {
     assert_no_table(
