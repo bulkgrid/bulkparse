@@ -115,6 +115,12 @@ fn continuation(text: &str) -> bool {
         .is_some_and(|c| c.is_lowercase() || "([{".contains(c))
 }
 
+/// Whether a part of a line (glyph ids in reading order) is a value, read
+/// with the spaces between its words as this detector reads it.
+pub(super) fn part_value(glyphs: &[Glyph], ids: &[usize]) -> bool {
+    !ids.is_empty() && fragment(glyphs, ids.to_vec()).value
+}
+
 fn fragment(glyphs: &[Glyph], ids: Vec<usize>) -> Fragment {
     let mut text = String::new();
     let mut words = 1;

@@ -171,33 +171,38 @@ pub(super) fn chunks(glyphs: &[Glyph], ids: &[usize]) -> Vec<Vec<usize>> {
 }
 
 fn numeric_lines(glyphs: &[Glyph], ids: &[usize], minimum: usize) -> Vec<f64> {
-    lines_of(glyphs, ids, minimum, numeric)
+    lines_of(glyphs, ids, minimum, |part| {
+        numeric(
+            &part
+                .iter()
+                .map(|&i| glyphs[i].text.as_str())
+                .collect::<String>(),
+        )
+    })
 }
 
-/// Baselines of lines with values, placeholders (`xx.x`) included, in at
-/// least two parts and at least half of them.
+/// Baselines of lines with values, placeholders (`xx.x`, `n (xx)`) included,
+/// in at least two parts and at least half of them. Parts are read as the
+/// whitespace detector reads them, with the spaces between their words.
 fn value_lines(glyphs: &[Glyph], ids: &[usize]) -> Vec<f64> {
-    lines_of(glyphs, ids, 2, super::whitespace_table::value)
+    lines_of(glyphs, ids, 2, |part| {
+        super::whitespace_table::part_value(glyphs, part)
+    })
 }
 
 /// Baselines of lines where at least `minimum` parts, and at least half of
 /// them, pass `test`.
-fn lines_of(glyphs: &[Glyph], ids: &[usize], minimum: usize, test: fn(&str) -> bool) -> Vec<f64> {
+fn lines_of(
+    glyphs: &[Glyph],
+    ids: &[usize],
+    minimum: usize,
+    test: impl Fn(&[usize]) -> bool,
+) -> Vec<f64> {
     lines(glyphs, ids)
         .into_iter()
         .filter_map(|line| {
             let parts = chunks(glyphs, &line);
-            let count = parts
-                .iter()
-                .filter(|part| {
-                    test(
-                        &part
-                            .iter()
-                            .map(|&i| glyphs[i].text.as_str())
-                            .collect::<String>(),
-                    )
-                })
-                .count();
+            let count = parts.iter().filter(|part| test(part)).count();
             (count >= minimum && count * 2 >= parts.len()).then_some(glyphs[line[0]].y)
         })
         .collect()

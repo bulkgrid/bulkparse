@@ -949,11 +949,26 @@ fn headings_over_a_blank_label_column_head_an_empty_first_column() {
     assert_eq!(t.rows.len(), 1 + 5);
 }
 
+/// The last page of a table shell: two heading lines and four body lines in
+/// `art`, with drawn rules above and under the headings and under the body,
+/// and a vertical line from top to bottom left of the value columns.
+fn ruled_shell(art: &str) -> Vec<u8> {
+    let baseline = |row: f64| 740. - row * PITCH;
+    let (bottom, top) = (baseline(6.) - 3.5, baseline(1.) + SIZE);
+    let mut drawing = String::new();
+    for y in [top, baseline(2.) - 3.5, bottom] {
+        drawing.push_str(&format!("36 {y:.2} 420 0.5 re f\n"));
+    }
+    let x = 40. + 43. * ADVANCE;
+    drawing.push_str(&format!(
+        "{x:.2} {bottom:.2} 0.5 {:.2} re f\n",
+        top - bottom
+    ));
+    drawn(art, &drawing)
+}
+
 #[test]
 fn a_ruled_shell_page_keeps_one_row_per_line_of_placeholders() {
-    // The last page of the table: drawn rules above and under the headings
-    // and under the body, and a vertical line from top to bottom left of the
-    // value columns.
     let art = "
 Parameter (unit)                              Active      Placebo     Total
 Normal Range      Visit       Statistic       (N=xx)      (N=xx)      (N=xx)
@@ -962,23 +977,44 @@ Normal Range      Visit       Statistic       (N=xx)      (N=xx)      (N=xx)
                               SD               xx.x        xx.x        xx.x
                               Min, Max         xx-xx       xx-xx       xx-xx
 ";
-    let baseline = |row: f64| 740. - row * PITCH;
-    let mut drawing = String::new();
-    for y in [baseline(1.) + SIZE, baseline(2.) - 3.5, baseline(6.) - 3.5] {
-        drawing.push_str(&format!("36 {y:.2} 420 0.5 re f\n"));
-    }
-    let x = 40. + 43. * ADVANCE;
-    let (bottom, top) = (baseline(6.) - 3.5, baseline(1.) + SIZE);
-    drawing.push_str(&format!(
-        "{x:.2} {bottom:.2} 0.5 {:.2} re f\n",
-        top - bottom
-    ));
-    let (tables, text, _) = parse_bytes(&drawn(art, &drawing));
+    let (tables, text, _) = parse_bytes(&ruled_shell(art));
     assert_eq!(tables.len(), 1, "{text:?}");
     let t = &tables[0];
     assert_eq!(t.header_rows, 1, "{:?}", t.rows);
     assert_eq!(t.row(0), CONTINUED_HEADER);
     assert_eq!(t.row(1), ["", "Day 85", "n", "xx", "xx", "xx"]);
     assert_eq!(t.row(4), ["", "", "Min, Max", "xx-xx", "xx-xx", "xx-xx"]);
+    assert_eq!(t.rows.len(), 1 + 4);
+}
+
+#[test]
+fn a_ruled_shell_page_of_count_placeholders_keeps_one_row_per_line() {
+    // `n (xx)`, a count placeholder with its percentage, has a space inside.
+    // The values sit right of their headings' starts, as in shells whose
+    // values are right-aligned.
+    let art = "
+Parameter (unit)                              Active      Placebo
+Normal Range      Visit       Statistic       (N=xx)      (N=xx)
+                  Day 85      n (%)             n (xx)      n (xx)
+                  Day 86      n (%)             n (xx)      n (xx)
+                  Day 87      n (%)             n (xx)      n (xx)
+                  Day 88      n (%)             n (xx)      n (xx)
+";
+    let (tables, text, _) = parse_bytes(&ruled_shell(art));
+    assert_eq!(tables.len(), 1, "{text:?}");
+    let t = &tables[0];
+    assert_eq!(t.header_rows, 1, "{:?}", t.rows);
+    assert_eq!(
+        t.row(0),
+        [
+            "Parameter (unit) Normal Range",
+            "Visit",
+            "Statistic",
+            "Active (N=xx)",
+            "Placebo (N=xx)"
+        ]
+    );
+    assert_eq!(t.row(1), ["", "Day 85", "n (%)", "n (xx)", "n (xx)"]);
+    assert_eq!(t.row(4), ["", "Day 88", "n (%)", "n (xx)", "n (xx)"]);
     assert_eq!(t.rows.len(), 1 + 4);
 }
