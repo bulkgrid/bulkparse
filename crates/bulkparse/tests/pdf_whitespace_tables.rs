@@ -908,3 +908,36 @@ Repeat       24 (24%)     19 (19%)
                 .any(|(c, _)| c.contains("Participant disposition"))
     );
 }
+
+// Public SAP shell, a page continuing a table: the parameter label column is
+// blank on this page, so its headings sit over no column of the body.
+const CONTINUED: &str = "
+Parameter (unit)                              Active      Placebo     Total
+Normal Range      Visit       Statistic       (N=xx)      (N=xx)      (N=xx)
+                  Day 8       n                 xx          xx          xx
+                              Mean             xx.x        xx.x        xx.x
+                              SD               xx.x        xx.x        xx.x
+                  Day 29      n                 xx          xx          xx
+                              Mean             xx.x        xx.x        xx.x
+";
+
+const CONTINUED_HEADER: [&str; 6] = [
+    "Parameter (unit) Normal Range",
+    "Visit",
+    "Statistic",
+    "Active (N=xx)",
+    "Placebo (N=xx)",
+    "Total (N=xx)",
+];
+
+#[test]
+fn headings_over_a_blank_label_column_head_an_empty_first_column() {
+    let (tables, text, _) = parse(CONTINUED);
+    assert_eq!(tables.len(), 1, "{text:?}");
+    let t = &tables[0];
+    assert_eq!(t.header_rows, 1, "{:?}", t.rows);
+    assert_eq!(t.row(0), CONTINUED_HEADER);
+    assert_eq!(t.row(1), ["", "Day 8", "n", "xx", "xx", "xx"]);
+    assert_eq!(t.row(2), ["", "", "Mean", "xx.x", "xx.x", "xx.x"]);
+    assert_eq!(t.rows.len(), 1 + 5);
+}

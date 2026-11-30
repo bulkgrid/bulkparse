@@ -542,7 +542,32 @@ fn region(
         return Ok(Region::None);
     }
 
-    let header = headings(rows, taken, top, &columns, em, ctx)?;
+    let mut header = headings(rows, taken, top, &columns, em, ctx)?;
+    // On a page that continues a table, the outer label column can be blank
+    // all the way down ("Parameter (unit)" continued from the page before),
+    // leaving its heading over no column. Headings that read with that column
+    // restored head an empty first column.
+    let mut ncols = ncols;
+    if header.is_none() {
+        if let Some(span) = blank_label_column(rows, taken, top, &columns, em) {
+            let restored = Columns {
+                spans: std::iter::once(span)
+                    .chain(columns.spans.iter().copied())
+                    .collect(),
+            };
+            let found = headings(rows, taken, top, &restored, em, ctx)?;
+            if found.as_ref().is_some_and(|(out, _)| {
+                out.iter()
+                    .any(|row| row.first().is_some_and(|(_, _, parts)| !parts.is_empty()))
+            }) {
+                header = found;
+                ncols += 1;
+                for cells in &mut grid {
+                    cells.insert(0, Vec::new());
+                }
+            }
+        }
+    }
     if header.is_none() && data.len() < 4 {
         return Ok(Region::None);
     }
@@ -616,6 +641,49 @@ fn heading_text(rows: &[Row], parts: &[Part]) -> String {
         .map(|&(r, p)| rows[r].parts[p].text.as_str())
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// The extent of headings left of the body's first column, on the heading
+/// lines above it that also hold headings over the body's columns: the
+/// heading of a label column left blank on this page. `None` without one.
+fn blank_label_column(
+    rows: &[Row],
+    taken: &[bool],
+    top: usize,
+    columns: &Columns,
+    em: f64,
+) -> Option<(f64, f64)> {
+    let edge = columns.spans[0].0 - em;
+    let mut span: Option<(f64, f64)> = None;
+    let mut below = top;
+    for _ in 0..HEADER_LINES {
+        if below == 0 {
+            break;
+        }
+        let r = below - 1;
+        let limit = if below == top { ROW_GAP } else { HEADER_GAP };
+        if taken[r] || rows[r].y - rows[below].y > em * limit {
+            break;
+        }
+        let parts: Vec<&Fragment> = rows[r].parts.iter().filter(|p| !p.rule()).collect();
+        // Lines of character-drawn rules are passed over, as by the headings.
+        if parts.is_empty() {
+            below = r;
+            continue;
+        }
+        let (outside, over): (Vec<&Fragment>, Vec<&Fragment>) =
+            parts.into_iter().partition(|p| p.right < edge);
+        // A line of values, or with nothing over the columns, ends the headings.
+        if over.is_empty() || outside.iter().chain(&over).any(|p| p.value) {
+            break;
+        }
+        for p in outside {
+            let (left, right) = span.unwrap_or((p.left, p.right));
+            span = Some((left.min(p.left), right.max(p.right)));
+        }
+        below = r;
+    }
+    span
 }
 
 /// Column headings stacked directly above the table: lines without values
