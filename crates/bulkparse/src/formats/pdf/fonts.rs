@@ -55,6 +55,18 @@ impl Font {
         let fallback = if !composite {
             let mut base = dict.clone();
             base.remove(b"ToUnicode");
+            // /Type /Font is required but often omitted; lopdf's encoding lookup
+            // rejects the dictionary without it, which lost whole documents.
+            base.set("Type", Object::Name(b"Font".to_vec()));
+            // Word and Ghostscript exports often omit /Encoding on subset
+            // TrueType fonts. Like poppler and pdf.js, read those codes as
+            // WinAnsi: StandardEncoding has no 0x80-0x9F punctuation, so
+            // right quotes, curly quotes and dashes would otherwise vanish.
+            if !base.has(b"Encoding")
+                && base.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"TrueType")
+            {
+                base.set("Encoding", Object::Name(b"WinAnsiEncoding".to_vec()));
+            }
             let encoding = base.get_font_encoding(doc).map_err(malformed)?;
             (0..=255u8)
                 .map(|code| {

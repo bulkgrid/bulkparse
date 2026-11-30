@@ -8,7 +8,7 @@ Detection requires at least three painted horizontal rules with consistent exten
 
 The detector rejects candidates whose endpoints cut through glyphs or words. Corpus review found short rule segments producing fragmented cells in a scientific PDF; this general boundary check removed those false positives. It does not inspect filenames, hashes, expected phrases or document-specific markers.
 
-Headers are not guessed: `header_rows` is zero, so GFM rendering adds an empty header row and retains every source row as data. Table-cell and text budgets apply. Detection remains heuristic and PDFs remain partial, with `pdf_table_inferred` diagnostics for reconstructed tables.
+Headers are not guessed: `header_rows` is zero, so GFM rendering adds an empty header row and retains every source row as data. (Later, whitespace-aligned tables gained header rows from column headings aligned above them; see the [implementation notes](implementation-notes.md).) Table-cell and text budgets apply. Detection remains heuristic and PDFs remain partial, with `pdf_table_inferred` diagnostics for reconstructed tables.
 
 Borderless tables, merged/spanning cells, rotated table geometry, very tall rows and complex clipping/transparency are not reliably supported. Some ambiguous tables deliberately remain prose. This is not a general table-understanding or visual-fidelity guarantee.
 

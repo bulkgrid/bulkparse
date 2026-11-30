@@ -23,6 +23,8 @@ pub fn render(document: &Document) -> MarkdownOutput {
 // only affects the Markdown separator between two prose paragraphs.
 pub(crate) fn pdf_continuation(first: &Block, next: &Block) -> Option<&'static str> {
     if next.source.page? != first.source.page?.checked_add(1)?
+        || first.furniture.is_some()
+        || next.furniture.is_some()
         || first.source.ocr.is_some()
         || next.source.ocr.is_some()
         || first.source.pdf_region.is_some()
