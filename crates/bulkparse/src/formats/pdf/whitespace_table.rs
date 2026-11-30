@@ -638,11 +638,14 @@ fn headings(
         if taken[r] || rows[r].y - rows[below].y > em * limit {
             break;
         }
-        // Rule fragments are drawing, not headings. A line of rules only is
-        // passed over; a rule beside headings (an underline set on the same
-        // baseline as a lower heading) only underlines the line above.
+        // Rules over two or more columns are drawing, not headings; a shorter
+        // run of rule characters is cell text ("---" for not applicable). A
+        // line of drawing only is passed over; drawing beside headings (an
+        // underline set on the same baseline as a lower heading) only
+        // underlines the line above.
+        let drawing = |p: &Fragment| p.rule() && columns.covered(p, em).is_some_and(|(a, b)| b > a);
         let ink: Vec<usize> = (0..row.parts.len())
-            .filter(|&p| !row.parts[p].rule())
+            .filter(|&p| !drawing(&row.parts[p]))
             .collect();
         if ink.is_empty() {
             if rules.len() == HEADER_RULES {
@@ -690,7 +693,7 @@ fn headings(
                     && rows[r - 1]
                         .parts
                         .iter()
-                        .any(|q| !q.rule() && q.left < p.right && p.left < q.right)
+                        .any(|q| !drawing(q) && q.left < p.right && p.left < q.right)
             })
             .collect();
         columns.centre(&parts, &stacked, &mut ranges, em);
@@ -709,7 +712,7 @@ fn headings(
         if ranges.windows(2).any(|w| w[1].0 <= w[0].1) {
             break;
         }
-        underlines = row.parts.iter().filter(|p| p.rule()).collect();
+        underlines = row.parts.iter().filter(|p| drawing(p)).collect();
         let spanning = ranges.iter().any(|(a, b)| b > a);
         // A line over the label column only is a title or caption, not a
         // heading stacked on the others; so is a single centred heading over

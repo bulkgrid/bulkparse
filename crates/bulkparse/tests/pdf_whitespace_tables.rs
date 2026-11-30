@@ -557,6 +557,44 @@ fn count_placeholders_with_a_percentage_are_values() {
     assert_eq!(t.find("Sex, n (%)")[1..], ["", "", "", ""]);
 }
 
+// Printed "not applicable" marks are cell text, not drawing, even though they
+// are written with rule characters.
+#[test]
+fn cell_aligned_dash_marks_are_kept_as_text() {
+    let markers = "
+Region                  Group A        Group B        Total
+-----------------------------------------------------------------
+                        ---            ---            ---
+North                   xx (xx%)       xx (xx%)       xx (xx%)
+South                   xx (xx%)       xx (xx%)       xx (xx%)
+East                    xx (xx%)       xx (xx%)       xx (xx%)
+West                    xx (xx%)       xx (xx%)       xx (xx%)
+
+
+A cell printed as --- indicates that this result is not applicable.
+";
+    let heading = "
+Region                  Group A        ---            Total
+North                   xx (xx%)       xx (xx%)       xx (xx%)
+South                   xx (xx%)       xx (xx%)       xx (xx%)
+East                    xx (xx%)       xx (xx%)       xx (xx%)
+West                    xx (xx%)       xx (xx%)       xx (xx%)
+";
+    for (art, expected) in [(markers, 4), (heading, 1)] {
+        let (tables, text, _) = parse(art);
+        let marks = tables
+            .iter()
+            .flat_map(|t| t.rows.iter().flatten().map(|(c, _)| c.as_str()))
+            .chain(text.iter().map(String::as_str))
+            .flat_map(str::split_whitespace)
+            .filter(|w| *w == "---")
+            .count();
+        assert_eq!(marks, expected, "{text:?}");
+    }
+    let (tables, _, _) = parse(heading);
+    assert_eq!(tables[0].row(0), ["Region", "Group A", "---", "Total"]);
+}
+
 #[test]
 fn bibliography_is_not_a_table() {
     assert_no_table(
