@@ -701,7 +701,14 @@ fn candidate(
                 .min(nc - 1);
             let cell = owner[r * nc + column];
             let (_, _, c0, c1) = regions[cell];
-            if a.x >= xs[c0] - a.em * 0.5 && b.end <= xs[c1] + b.em * 0.5 {
+            // The allowance covers letters overhanging an edge, not a break
+            // between words that falls on the edge: the word after it starts
+            // where the next column's entries start.
+            let crosses = part.windows(2).any(|w| {
+                at_edge(&glyphs[w[0]], &glyphs[w[1]], xs[c0])
+                    || at_edge(&glyphs[w[0]], &glyphs[w[1]], xs[c1])
+            });
+            if !crosses && a.x >= xs[c0] - a.em * 0.5 && b.end <= xs[c1] + b.em * 0.5 {
                 buckets[cell].extend(part.iter().map(|&i| glyphs[i].clone()));
                 continue;
             }
@@ -715,9 +722,11 @@ fn candidate(
                     }
                     let a = &glyphs[part[stop - 1]];
                     let b = &glyphs[part[stop]];
-                    // A painted divider can separate tightly padded cells.
+                    // A painted divider can separate tightly padded cells, and
+                    // an inferred one a break between words that falls on it.
                     // Never cut an unspaced word merely to fit a guessed grid.
-                    if !painted_vs[r][c] || b.x - a.end < a.em.min(b.em) * 0.1 {
+                    let painted = painted_vs[r][c] && b.x - a.end >= a.em.min(b.em) * 0.1;
+                    if !painted && !at_edge(a, b, xs[c]) {
                         return Ok(None);
                     }
                 }
@@ -869,6 +878,15 @@ pub(super) fn join_adjacent(tables: &mut Vec<Table>, rules: &[Rule]) {
             i += 1;
         }
     }
+}
+
+/// A break between two glyphs of a line (a blank glyph, or a gap wider than
+/// letter spacing) whose gap contains the column edge `x`, within 0.1 em.
+fn at_edge(before: &Glyph, after: &Glyph, x: f64) -> bool {
+    let em = before.em.min(after.em);
+    let blank = |g: &Glyph| g.text.trim().is_empty();
+    let gap = blank(before) || blank(after) || after.x - before.end >= em * 0.05;
+    gap && !blank(after) && before.end <= x + em * 0.1 && after.x >= x - em * 0.1
 }
 
 #[cfg(test)]
