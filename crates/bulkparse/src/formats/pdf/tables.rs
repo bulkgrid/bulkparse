@@ -10,7 +10,8 @@ pub(super) struct Table {
     pub em: f64,
     pub rows: Vec<Vec<Cell>>,
     /// Leading rows that are column headings. Only set from layout evidence
-    /// (headings aligned above whitespace columns); otherwise 0.
+    /// (headings aligned above whitespace columns, or a bold or ruled-off
+    /// heading band in a grid); otherwise 0.
     pub header_rows: usize,
 }
 
@@ -392,6 +393,7 @@ pub(super) fn extract(
     tables.extend(super::grid::extract(
         glyphs,
         &rules,
+        &rules,
         &mut used,
         &mut released,
         ctx,
@@ -409,6 +411,7 @@ pub(super) fn extract(
     tables.extend(super::grid::extract(
         glyphs,
         &joined,
+        &rules,
         &mut used,
         &mut released,
         ctx,

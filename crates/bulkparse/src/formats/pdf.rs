@@ -160,9 +160,9 @@ fn page_blocks(
                     },
                     source.clone(),
                 )?);
-                ctx.diagnostic("pdf_table_inferred", "Inferred a table from painted boundaries, aligned data or repeated styled rows. Merged cells use rectangular boundaries or aligned header/label evidence; header rows are marked only when column headings are aligned above a whitespace table.",source.clone(),true);
+                ctx.diagnostic("pdf_table_inferred", "Inferred a table from painted boundaries, aligned data or repeated styled rows. Merged cells use rectangular boundaries or aligned header/label evidence; header rows are marked only from layout evidence: headings aligned above a whitespace table, a bold heading band over plain rows, or a line under the headings of an otherwise unruled grid.",source.clone(),true);
                 if table.header_rows > 0 {
-                    ctx.diagnostic("pdf_table_header_inferred", "Marked column headings stacked above a table without rules as header rows; a heading spanning several columns is its own header row.",source.clone(),true);
+                    ctx.diagnostic("pdf_table_header_inferred", "Marked column headings as header rows from layout evidence (headings stacked above a table without rules, a bold heading band, or a line under the headings of an unruled grid); a heading spanning several columns is its own header row.",source.clone(),true);
                 }
             }
         }
