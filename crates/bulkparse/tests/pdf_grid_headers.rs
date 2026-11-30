@@ -250,6 +250,29 @@ fn records_divided_by_a_partial_line_are_not_headings() {
     assert_eq!(t[0].header_rows, 1, "{:?}", t[0].rows);
 }
 
+// A worksheet: a bold section label with a fill-in prompt is a form field,
+// not a column heading, even over bold column labels.
+#[test]
+fn a_bold_row_with_a_fill_in_blank_is_not_a_header() {
+    let sheet: &[(&str, &[&str])] = &[
+        ("F2", &["Mental state:", "[exam if used: ______]"]),
+        ("F2", &["Areas", "Probes"]),
+        ("F1", &["Arousal and attention", "Confusion or clarity"]),
+        ("F1", &["Orientation", "Time, place and person"]),
+        ("F1", &["Memory", "Registration and recall"]),
+    ];
+    let mut content = String::from("0.5 w ");
+    for r in 0..=sheet.len() {
+        content += &line(TOP - PITCH * r as f64);
+    }
+    let bottom = TOP - PITCH * sheet.len() as f64;
+    for x in [LEFT, 200., RIGHT] {
+        content += &format!("{x} {TOP} m {x} {bottom} l S ");
+    }
+    let (t, _) = tables(content + &text(sheet));
+    assert_eq!(t[0].header_rows, 0, "{:?}", t[0].rows);
+}
+
 // A shell whose group heading spans two columns with a line under it: that
 // partial line is heading structure, not a division of records.
 #[test]

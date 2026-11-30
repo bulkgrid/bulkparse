@@ -896,9 +896,10 @@ struct RowFacts {
 ///   holding values below it before any drawn division (a table shell with
 ///   lines only at the top, under the headings and at the bottom).
 ///
-/// The heading rows hold no values, one of them has two or more filled
-/// cells, none of their cells reaches into the rows below, and none after a
-/// row of headings is a lone group label.
+/// The heading rows hold no values or fill-in blanks (`____`, a form
+/// prompt), one of them has two or more filled cells, none of their cells
+/// reaches into the rows below, and none after a row of headings is a lone
+/// group label.
 fn heading_rows(rows: &[Vec<Cell>], facts: &[RowFacts]) -> usize {
     let n = rows.len();
     let columns = rows
@@ -915,7 +916,9 @@ fn heading_rows(rows: &[Vec<Cell>], facts: &[RowFacts]) -> usize {
     let heading = |k: usize| {
         k >= 1
             && n - k >= 2
-            && rows[..k].iter().all(|r| !value(r))
+            && rows[..k]
+                .iter()
+                .all(|r| !value(r) && !r.iter().any(|c| c.text.contains("___")))
             && rows[..k].iter().any(|r| filled(r) >= 2)
             && rows[..k]
                 .iter()
