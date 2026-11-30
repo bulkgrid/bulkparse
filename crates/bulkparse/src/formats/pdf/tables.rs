@@ -171,6 +171,18 @@ pub(super) fn chunks(glyphs: &[Glyph], ids: &[usize]) -> Vec<Vec<usize>> {
 }
 
 fn numeric_lines(glyphs: &[Glyph], ids: &[usize], minimum: usize) -> Vec<f64> {
+    lines_of(glyphs, ids, minimum, numeric)
+}
+
+/// Baselines of lines with values, placeholders (`xx.x`) included, in at
+/// least two parts and at least half of them.
+fn value_lines(glyphs: &[Glyph], ids: &[usize]) -> Vec<f64> {
+    lines_of(glyphs, ids, 2, super::whitespace_table::value)
+}
+
+/// Baselines of lines where at least `minimum` parts, and at least half of
+/// them, pass `test`.
+fn lines_of(glyphs: &[Glyph], ids: &[usize], minimum: usize, test: fn(&str) -> bool) -> Vec<f64> {
     lines(glyphs, ids)
         .into_iter()
         .filter_map(|line| {
@@ -178,7 +190,7 @@ fn numeric_lines(glyphs: &[Glyph], ids: &[usize], minimum: usize) -> Vec<f64> {
             let count = parts
                 .iter()
                 .filter(|part| {
-                    numeric(
+                    test(
                         &part
                             .iter()
                             .map(|&i| glyphs[i].text.as_str())
@@ -659,6 +671,20 @@ pub(super) fn extract(
             }
             bands.extend(extra);
             bands.sort_by(|a, b| b.total_cmp(a));
+            // Lines of placeholder values (`xx.x`, `xx-xx`) in one band are
+            // rows of a table shell that the numeric anchors cannot split.
+            // Leave them to the whitespace detector rather than read the band
+            // as one row.
+            let shell_rows = value_lines(glyphs, &ids);
+            if bands.windows(2).any(|band| {
+                shell_rows
+                    .iter()
+                    .filter(|&&y| y < band[0] && y > band[1])
+                    .count()
+                    >= 3
+            }) {
+                continue;
+            }
             let nrows = bands.len() - 1;
             let ncols = cuts.len() + 1;
             let cells = nrows
