@@ -44,6 +44,11 @@ fn text(rows: &[(&str, &[&str])]) -> String {
     for (r, (font, cells)) in rows.iter().enumerate() {
         let y = TOP - PITCH * r as f64 - 14.;
         for (c, cell) in cells.iter().enumerate() {
+            // A leading `*` sets one cell in bold.
+            let (font, cell) = match cell.strip_prefix('*') {
+                Some(rest) => ("F2", rest),
+                None => (*font, *cell),
+            };
             if !cell.is_empty() {
                 s += &format!("/{font} 10 Tf 1 0 0 1 {} {y} Tm ({cell}) Tj ", COLUMNS[c]);
             }
@@ -67,6 +72,13 @@ fn ruled_grid(rows: &[(&str, &[&str])]) -> String {
         s += &format!("{x} {TOP} m {x} {bottom} l S ");
     }
     s + &text(rows)
+}
+
+/// A drawn line along the top of row `r` across columns `from..to`.
+fn partial(r: usize, from: usize, to: usize) -> String {
+    let edges = [LEFT, 200., 320., 440., RIGHT];
+    let y = TOP - PITCH * r as f64;
+    format!("{} {y} m {} {y} l S ", edges[from], edges[to])
 }
 
 /// A table shell drawn as white cell fills, with lines drawn only at the
@@ -215,4 +227,63 @@ fn lines_under_every_row_or_values_above_the_line_are_no_header() {
         &[],
     ));
     assert_eq!(t[0].header_rows, 0, "{:?}", t[0].rows);
+}
+
+// A protocol table with records divided by a partial line (through one
+// column) above a later line across the grid: that line is not under the
+// headings, and the records above it are not headings.
+#[test]
+fn records_divided_by_a_partial_line_are_not_headings() {
+    let records: &[(&str, &[&str])] = &[
+        ("F1", &["Prescreening", "Visit 0", "Blood", "Kit A"]),
+        ("F1", &["Screening", "Visit 1", "Urine", "Kit B"]),
+    ];
+    let mut plain = vec![("F1", HEADINGS)];
+    plain.extend_from_slice(records);
+    plain.extend(BODY.iter().map(|r| ("F1", *r)));
+    let content = |rows: &[(&str, &[&str])]| booktabs(rows, 3, &[]) + &partial(2, 2, 3);
+    let (t, _) = tables(content(&plain));
+    assert_eq!(t[0].header_rows, 0, "{:?}", t[0].rows);
+    // With a bold heading row, that row is the header.
+    plain[0] = ("F2", HEADINGS);
+    let (t, _) = tables(content(&plain));
+    assert_eq!(t[0].header_rows, 1, "{:?}", t[0].rows);
+}
+
+// A shell whose group heading spans two columns with a line under it: that
+// partial line is heading structure, not a division of records.
+#[test]
+fn a_line_under_a_spanning_heading_stays_in_the_heading_band() {
+    let rows: Vec<(&str, &[&str])> = vec![
+        ("F1", &["", "Treatment", "", "Total"]),
+        ("F1", &["Characteristic", "Drug A", "Drug B", "(N=xx)"]),
+        ("F1", BODY[0]),
+        ("F1", BODY[1]),
+        ("F1", BODY[2]),
+    ];
+    let edges = [LEFT, 200., 320., 440., RIGHT];
+    let mut s = String::from("1 g ");
+    for r in 0..rows.len() {
+        let y = TOP - PITCH * (r + 1) as f64;
+        // The spanning heading is one fill over Drug A and Drug B.
+        let cells: Vec<(f64, f64)> = if r == 0 {
+            vec![
+                (edges[0], edges[1]),
+                (edges[1], edges[3]),
+                (edges[3], edges[4]),
+            ]
+        } else {
+            edges.windows(2).map(|w| (w[0], w[1])).collect()
+        };
+        for (a, b) in cells {
+            s += &format!("{a} {y} {} {PITCH} re f ", b - a);
+        }
+    }
+    s += "0 g 0.5 w ";
+    for r in [0, 2, rows.len()] {
+        s += &line(TOP - PITCH * r as f64);
+    }
+    s += &partial(1, 1, 3);
+    let (t, _) = tables(s + &text(&rows));
+    assert_eq!(t[0].header_rows, 2, "{:?}", t[0].rows);
 }

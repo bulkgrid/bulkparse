@@ -837,20 +837,26 @@ fn candidate(
     {
         last -= 1;
     }
-    // Per row: bold and all text glyphs, and whether a drawn line runs the
-    // full width along its top edge.
-    let weight: Vec<(usize, usize)> = (first..last)
+    // Per row: bold and all text glyphs, and the drawn lines along its top
+    // edge.
+    let facts: Vec<RowFacts> = (first..last)
         .map(|r| {
-            ids.iter()
-                .map(|&i| &glyphs[i])
-                .filter(|g| !g.text.trim().is_empty() && g.y < ys[r] && g.y > ys[r + 1])
-                .fold((0, 0), |(b, n), g| (b + usize::from(g.bold), n + 1))
+            let mut f = RowFacts {
+                ruled: r > first && covered(&stroked, ys[r], xs[0], xs[nc]),
+                divided: r > first && (0..nc).any(|c| covered(&stroked, ys[r], xs[c], xs[c + 1])),
+                ..RowFacts::default()
+            };
+            for g in ids.iter().map(|&i| &glyphs[i]) {
+                if g.text.trim().is_empty() || g.y >= ys[r] || g.y <= ys[r + 1] {
+                    continue;
+                }
+                f.bold += usize::from(g.bold);
+                f.text += 1;
+            }
+            f
         })
         .collect();
-    let ruled: Vec<bool> = (first..last)
-        .map(|r| r > first && covered(&stroked, ys[r], xs[0], xs[nc]))
-        .collect();
-    let header_rows = heading_rows(&rows[first..last], &weight, &ruled);
+    let header_rows = heading_rows(&rows[first..last], &facts);
     let top = ys[first];
     let bottom = ys[last];
     let rows = rows.drain(first..last).collect();
@@ -869,17 +875,31 @@ fn candidate(
     }))
 }
 
+/// What the layout shows about one grid row.
+#[derive(Default)]
+struct RowFacts {
+    /// Bold and all text glyphs in the row.
+    bold: usize,
+    text: usize,
+    /// A drawn line along its top edge across the whole grid.
+    ruled: bool,
+    /// A drawn line along its top edge across at least one cell.
+    divided: bool,
+}
+
 /// Leading rows that the layout marks as column headings, or 0. Either:
-/// - a ruled band: a drawn full-width line within the first eight rows with
-///   at least two unruled rows holding values below it (a booktabs shell: a
-///   line under the headings and none between body rows); or
 /// - a bold band: up to three leading rows at least 90% bold over at least
-///   two text rows, two thirds of them less than half bold.
+///   two text rows, two thirds of them less than half bold; or, without one,
+/// - a ruled band: a line drawn across the grid within the first eight rows,
+///   with no partial line dividing the rows above it except under a heading
+///   spanning several columns, and at least two rows
+///   holding values below it before any drawn division (a table shell with
+///   lines only at the top, under the headings and at the bottom).
 ///
 /// The heading rows hold no values, one of them has two or more filled
 /// cells, none of their cells reaches into the rows below, and none after a
 /// row of headings is a lone group label.
-fn heading_rows(rows: &[Vec<Cell>], weight: &[(usize, usize)], ruled: &[bool]) -> usize {
+fn heading_rows(rows: &[Vec<Cell>], facts: &[RowFacts]) -> usize {
     let n = rows.len();
     let columns = rows
         .iter()
@@ -905,27 +925,37 @@ fn heading_rows(rows: &[Vec<Cell>], weight: &[(usize, usize)], ruled: &[bool]) -
     // A single filled cell under column headings is a group label, not a
     // heading: a bold band ends before it, and a ruled band cannot hold it.
     let group = |r: usize| filled(&rows[r]) == 1 && rows[..r].iter().any(|row| filled(row) >= 2);
-    // The heading line: the latest drawn line within the first eight rows
-    // over at least two unruled rows holding values (a ruled table has a
-    // line under every row). Lines with only empty rows below (a fill
-    // reaching past the bottom line) are not inside the table.
+    let mostly = |bold: usize, text: usize| text > 0 && bold * 10 >= text * 9;
+    let k = (0..n.min(3))
+        .take_while(|&r| mostly(facts[r].bold, facts[r].text) && !group(r))
+        .count();
+    let body: Vec<&RowFacts> = facts[k..].iter().filter(|f| f.text > 0).collect();
+    let plain = body.iter().filter(|f| f.bold * 2 < f.text).count();
+    if body.len() >= 2 && plain * 3 >= body.len() * 2 && heading(k) {
+        return k;
+    }
+    // Lines with only empty rows below them (a fill reaching past the bottom
+    // line) are not inside the table.
     let end = rows
         .iter()
         .rposition(|r| filled(r) > 0)
         .map_or(0, |e| e + 1);
-    let ruled_band = (1..end.min(9)).rev().filter(|&k| ruled[k]).find(|&k| {
-        let next = (k + 1..end).find(|&r| ruled[r]).unwrap_or(end);
-        next - k >= 2 && heading(k) && !(0..k).any(group) && rows[k..next].iter().any(|r| value(r))
-    });
-    let bold = |r: usize| weight[r].1 > 0 && weight[r].0 * 10 >= weight[r].1 * 9;
-    let k = (0..n.min(3)).take_while(|&r| bold(r) && !group(r)).count();
-    let body: Vec<usize> = (k..n).filter(|&r| weight[r].1 > 0).collect();
-    let plain = body
-        .iter()
-        .filter(|&&r| weight[r].0 * 2 < weight[r].1)
-        .count();
-    let bold_band = (body.len() >= 2 && plain * 3 >= body.len() * 2 && heading(k)).then_some(k);
-    ruled_band.into_iter().chain(bold_band).max().unwrap_or(0)
+    (1..end.min(9))
+        .rev()
+        .filter(|&k| facts[k].ruled)
+        .find(|&k| {
+            let next = (k + 1..end).find(|&r| facts[r].divided).unwrap_or(end);
+            next - k >= 2
+                && (1..k).all(|r| {
+                    facts[r].ruled
+                        || !facts[r].divided
+                        || rows[r - 1].iter().any(|c| c.col_span > 1)
+                })
+                && heading(k)
+                && !(0..k).any(group)
+                && rows[k..next].iter().any(|r| value(r))
+        })
+        .unwrap_or(0)
 }
 
 // A filled header band and stroked body can be found in different passes.
