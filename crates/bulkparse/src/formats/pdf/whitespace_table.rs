@@ -24,6 +24,15 @@ struct Fragment {
     words: usize,
 }
 
+impl Fragment {
+    /// A rule drawn with characters (`-----`, `_____`, `=====`), at least
+    /// three and nothing else: drawing between headings and the body.
+    fn rule(&self) -> bool {
+        let ink: Vec<char> = self.text.chars().filter(|c| !c.is_whitespace()).collect();
+        ink.len() >= 3 && ink.iter().all(|c| "-_=‒–—―─━".contains(*c))
+    }
+}
+
 struct Row {
     ids: Vec<usize>,
     y: f64,
@@ -55,6 +64,8 @@ const BODY_WORDS: usize = 8;
 const LABEL_WORDS: usize = 10;
 const HEADER_WORDS: usize = 6;
 const HEADER_LINES: usize = 5;
+/// Most character-drawn rules taken between and around heading lines.
+const HEADER_RULES: usize = 3;
 /// Largest baseline step inside a table body (a blank line between groups).
 const ROW_GAP: f64 = 4.;
 /// Largest baseline step between stacked heading lines.
@@ -159,7 +170,13 @@ impl Columns {
     /// under another heading never widens: it continues that heading. A heading over
     /// the middle half of one column's values stays with it, and headings over one
     /// column each claim their neighbours, so those never widen.
-    fn centre(&self, parts: &[Fragment], stacked: &[bool], ranges: &mut [(usize, usize)], em: f64) {
+    fn centre(
+        &self,
+        parts: &[&Fragment],
+        stacked: &[bool],
+        ranges: &mut [(usize, usize)],
+        em: f64,
+    ) {
         let centre = |(a, b): (usize, usize)| (self.spans[a].0 + self.spans[b].1) / 2.;
         for k in (0..parts.len()).filter(|&k| !stacked[k]) {
             let middle = (parts[k].left + parts[k].right) / 2.;
@@ -567,8 +584,9 @@ type Range = (usize, usize);
 type HeaderRow = Vec<(usize, usize, Vec<Part>)>;
 /// Header rows and the lines they use.
 type Header = (Vec<HeaderRow>, Vec<usize>);
-/// A heading line: its row, whether a heading spans columns, and the ranges.
-type HeadingLine = (usize, bool, Vec<Range>);
+/// A heading line: its row, whether a heading spans columns, and each
+/// heading fragment's index with its range.
+type HeadingLine = (usize, bool, Vec<(usize, Range)>);
 
 fn heading_text(rows: &[Row], parts: &[Part]) -> String {
     parts
@@ -595,6 +613,10 @@ fn headings(
     let ncols = columns.spans.len();
     // From the lowest line upward.
     let mut found: Vec<HeadingLine> = Vec::new();
+    // Character-drawn rules passed on the way, and the rules directly below
+    // the line being examined: they underline its headings.
+    let mut rules = Vec::new();
+    let mut underlines: Vec<&Fragment> = Vec::new();
     let mut below = top;
     while below > 0 && found.len() < HEADER_LINES {
         ctx.node()?;
@@ -605,14 +627,40 @@ fn headings(
         } else {
             HEADER_GAP
         };
-        if taken[r]
-            || rows[r].y - rows[below].y > em * limit
-            || row.parts.iter().any(|p| p.value || p.words > HEADER_WORDS)
-        {
+        if taken[r] || rows[r].y - rows[below].y > em * limit {
             break;
         }
-        let Some(mut ranges) = row
-            .parts
+        // Rule fragments are drawing, not headings. A line of rules only is
+        // passed over; a rule beside headings (an underline set on the same
+        // baseline as a lower heading) only underlines the line above.
+        let ink: Vec<usize> = (0..row.parts.len())
+            .filter(|&p| !row.parts[p].rule())
+            .collect();
+        if ink.is_empty() {
+            if rules.len() == HEADER_RULES {
+                break;
+            }
+            rules.push(r);
+            // A rule over the label column above the headings is the
+            // table's top border: a line above it is a title.
+            if !found.is_empty()
+                && row
+                    .parts
+                    .iter()
+                    .any(|p| columns.covered(p, em).is_some_and(|(a, _)| a == 0))
+            {
+                break;
+            }
+            underlines = row.parts.iter().collect();
+            below = r;
+            continue;
+        }
+        let under = std::mem::take(&mut underlines);
+        let parts: Vec<&Fragment> = ink.iter().map(|&p| &row.parts[p]).collect();
+        if parts.iter().any(|p| p.value || p.words > HEADER_WORDS) {
+            break;
+        }
+        let Some(mut ranges) = parts
             .iter()
             .map(|p| columns.covered(p, em))
             .collect::<Option<Vec<_>>>()
@@ -625,8 +673,7 @@ fn headings(
         }
         // A heading directly under a heading on the line above continues it
         // ("Time" under "Planned Relative"); only a top line can span.
-        let stacked: Vec<bool> = row
-            .parts
+        let stacked: Vec<bool> = parts
             .iter()
             .map(|p| {
                 r > 0
@@ -635,10 +682,26 @@ fn headings(
                     && rows[r - 1]
                         .parts
                         .iter()
-                        .any(|q| q.left < p.right && p.left < q.right)
+                        .any(|q| !q.rule() && q.left < p.right && p.left < q.right)
             })
             .collect();
-        columns.centre(&row.parts, &stacked, &mut ranges, em);
+        columns.centre(&parts, &stacked, &mut ranges, em);
+        // The only heading over a rule that spans value columns heads those
+        // columns: the rule is drawn under exactly the group it names.
+        for rule in under {
+            let inside: Vec<usize> = (0..parts.len())
+                .filter(|&k| rule.left <= parts[k].left && parts[k].right <= rule.right)
+                .collect();
+            if let ([k], Some((a, b))) = (&inside[..], columns.covered(rule, em)) {
+                if a > 0 && b > a {
+                    ranges[*k] = (a, b);
+                }
+            }
+        }
+        if ranges.windows(2).any(|w| w[1].0 <= w[0].1) {
+            break;
+        }
+        underlines = row.parts.iter().filter(|p| p.rule()).collect();
         let spanning = ranges.iter().any(|(a, b)| b > a);
         // A line over the label column only is a title or caption, not a
         // heading stacked on the others; so is a single centred heading over
@@ -648,7 +711,7 @@ fn headings(
         {
             break;
         }
-        found.push((r, spanning, ranges));
+        found.push((r, spanning, ink.into_iter().zip(ranges).collect()));
         below = r;
     }
     if found.is_empty() {
@@ -664,8 +727,8 @@ fn headings(
         let mut parts: Vec<(usize, usize, (usize, usize))> = Vec::new();
         while j < found.len() && found[j].1 == spanning {
             let (r, _, ranges) = &found[j];
-            for (p, range) in ranges.iter().enumerate() {
-                parts.push((*r, p, *range));
+            for &(p, range) in ranges {
+                parts.push((*r, p, range));
             }
             lines.push(*r);
             j += 1;
@@ -711,5 +774,6 @@ fn headings(
     if covered.iter().filter(|&&c| c).count() * 2 < ncols {
         return Ok(None);
     }
+    lines.extend(rules);
     Ok(Some((out, lines)))
 }

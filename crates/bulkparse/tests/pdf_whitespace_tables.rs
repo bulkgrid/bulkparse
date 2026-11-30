@@ -454,6 +454,72 @@ Shift                n (%)     n (%)        n (%)     n (%)      n (%)     n (%)
     );
 }
 
+// Monospace SAS-style shell: rules drawn with dashes separate the headings
+// from the body, and a dashed underline names its column group. The
+// underline shares a baseline with the first line of a stacked heading.
+const DASHED: &str = "
+                               Treatment
+            Time         ---------------------------------
+Test        Point            A           B           C       Overall
+----------------------------------------------------------------------
+Sex         Male         x (xx.x%)   x (xx.x%)   x (xx.x%)   x (xx.x%)
+            Female       x (xx.x%)   x (xx.x%)   x (xx.x%)   x (xx.x%)
+Age (yrs)   n                x           x           x           x
+            Mean           x.x         x.x         x.x         x.x
+            SD             x.xx        x.xx        x.xx        x.xx
+";
+
+#[test]
+fn dashed_rules_separate_headings_and_an_underline_spans_its_group() {
+    let (tables, text, _) = parse(DASHED);
+    assert_eq!(tables.len(), 1, "{text:?}");
+    let t = &tables[0];
+    assert_eq!(t.header_rows, 2, "{:?}", t.rows);
+    let spanner: Vec<_> = t.rows[0]
+        .iter()
+        .map(|(text, span)| (text.as_str(), *span))
+        .collect();
+    assert_eq!(spanner, [("", 1), ("", 1), ("Treatment", 3), ("", 1)]);
+    assert_eq!(t.row(1), ["Test", "Time Point", "A", "B", "C", "Overall"]);
+    assert_eq!(
+        t.find("Male"),
+        [
+            "Sex",
+            "Male",
+            "x (xx.x%)",
+            "x (xx.x%)",
+            "x (xx.x%)",
+            "x (xx.x%)"
+        ]
+    );
+    // The rules are drawing: neither cells nor text keep them.
+    assert!(!text.iter().any(|t| t.contains("---")), "{text:?}");
+    assert!(t.rows.iter().flatten().all(|(c, _)| !c.contains("---")));
+}
+
+// A full-width rule above the headings is the table's top border: the
+// centred title above it is not a heading spanning the value columns.
+#[test]
+fn a_title_above_the_top_border_stays_text() {
+    let art = "
+                    Summary of Vital Signs
+----------------------------------------------------------------------
+Test        Visit            A           B           C       Overall
+----------------------------------------------------------------------
+Sex         Male         x (xx.x%)   x (xx.x%)   x (xx.x%)   x (xx.x%)
+            Female       x (xx.x%)   x (xx.x%)   x (xx.x%)   x (xx.x%)
+Age (yrs)   n                x           x           x           x
+            Mean           x.x         x.x         x.x         x.x
+            SD             x.xx        x.xx        x.xx        x.xx
+";
+    let (tables, text, _) = parse(art);
+    assert_eq!(tables.len(), 1, "{text:?}");
+    let t = &tables[0];
+    assert_eq!(t.header_rows, 1, "{:?}", t.rows);
+    assert_eq!(t.row(0), ["Test", "Visit", "A", "B", "C", "Overall"]);
+    assert!(text.iter().any(|t| t.contains("Summary of Vital Signs")));
+}
+
 #[test]
 fn bibliography_is_not_a_table() {
     assert_no_table(
