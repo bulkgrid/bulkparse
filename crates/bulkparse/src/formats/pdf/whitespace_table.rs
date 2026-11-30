@@ -91,6 +91,14 @@ pub(super) fn value(text: &str) -> bool {
             && bare
                 .chars()
                 .all(|c| c.is_ascii_digit() || "xX.,;()%-−+± :/[]".contains(c)))
+        // A count placeholder with its percentage placeholder: `n (xx)`.
+        // `n (%)` is a heading, not a value.
+        || bare
+            .strip_prefix(['n', 'N'])
+            .and_then(|rest| rest.strip_prefix(' '))
+            .and_then(|rest| rest.strip_prefix('('))
+            .and_then(|rest| rest.strip_suffix(')'))
+            .is_some_and(|inner| inner.contains(['x', 'X']) && value(inner))
 }
 
 /// Text that continues a wrapped line rather than starting a new label.

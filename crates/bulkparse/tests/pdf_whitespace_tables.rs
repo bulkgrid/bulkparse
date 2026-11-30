@@ -520,6 +520,43 @@ Age (yrs)   n                x           x           x           x
     assert!(text.iter().any(|t| t.contains("Summary of Vital Signs")));
 }
 
+// Public SAP shell: counts are written `n (xx)`, a count placeholder with its
+// percentage; the `n (%)` in the group labels stays a label.
+const COUNTS: &str = "
+                                 Drug 0.5    Drug 2.5    Vehicle      Total
+                                  (N=xx)      (N=xx)      (N=xx)      (N=xx)
+
+Region, n (%)
+   North America                  n (xx)      n (xx)      n (xx)      n (xx)
+   Europe                         n (xx)      n (xx)      n (xx)      n (xx)
+Sex, n (%)
+   Male                           n (xx)      n (xx)      n (xx)      n (xx)
+   Female                         n (xx)      n (xx)      n (xx)      n (xx)
+";
+
+#[test]
+fn count_placeholders_with_a_percentage_are_values() {
+    let (tables, text, _) = parse(COUNTS);
+    assert_eq!(tables.len(), 1, "{text:?}");
+    let t = &tables[0];
+    assert_eq!(t.header_rows, 1, "{:?}", t.rows);
+    assert_eq!(
+        t.row(0),
+        [
+            "",
+            "Drug 0.5 (N=xx)",
+            "Drug 2.5 (N=xx)",
+            "Vehicle (N=xx)",
+            "Total (N=xx)"
+        ]
+    );
+    assert_eq!(
+        t.find("Europe"),
+        ["Europe", "n (xx)", "n (xx)", "n (xx)", "n (xx)"]
+    );
+    assert_eq!(t.find("Sex, n (%)")[1..], ["", "", "", ""]);
+}
+
 #[test]
 fn bibliography_is_not_a_table() {
     assert_no_table(
