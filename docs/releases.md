@@ -1,11 +1,8 @@
 # Publishing BulkParse
 
-The release workflow is `.github/workflows/release.yml`. It builds and tests the
-actual packages before publishing. Manual runs default to **build artifacts only**;
-pushing a matching stable `vX.Y.Z` tag enables publication. A manual run can also
-publish when its `publish` input is checked and its ref is that version tag.
-Attempting to publish from a branch fails before building. Nothing has been
-published merely by adding this workflow.
+For routine releases, **push the version tag once**. The [release workflow](../.github/workflows/release.yml)
+builds, tests, and checksums the packages before publishing them. Skip the
+separate manual build on `main`. The tagged workflow would rebuild every package.
 
 This follows the existing Bulkgrid SDK/CLI publishing setup: Node 24, npm
 11.12.1, `--access public`, and GitHub OIDC trusted publishing with no npm token.
@@ -95,41 +92,38 @@ Official setup references:
 [PyPI pending publishers](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/),
 [crates.io authentication action](https://github.com/rust-lang/crates-io-auth-action).
 
-## Build, inspect and release
+## Publish a release
 
 1. Update the workspace version and `workspace.dependencies.bulkparse.version`
    in `Cargo.toml`, the CLI's native-OCR dependency version, and the Node/WASM
-   `package.json` versions together. Regenerate `Cargo.lock`. Python derives its
-   version from the Rust workspace. `python3 scripts/release/check.py` checks this.
-   This pipeline accepts stable `X.Y.Z` versions; prerelease support is not enabled.
-2. Commit the intended source and run **Release packages → Run workflow**, leaving
-   **publish unchecked**. This
-   builds five platform packages, five Python ABI3 wheels, a Python source
-   archive, WASM, and five standalone CLI archives. It does not publish.
-3. Inspect the `release` Actions artifact and checksums. Build jobs test the
-   installed Node packages/CLI and Python wheels; the source archive is rebuilt
-   independently; WASM is installed and exercised from its packed archive.
-4. Once account setup and validation pass, tag that reviewed commit and push:
+   `package.json` versions together. Use a stable `X.Y.Z` version. Python inherits
+   the Rust workspace version. Regenerate `Cargo.lock` and update `CHANGELOG.md`.
+2. Run `python3 scripts/release/check.py` and the relevant tests. Commit the
+   release changes, push to `main`, and confirm **Validate** passes for that commit.
+3. Tag the validated commit with the matching version using
+   `git tag vX.Y.Z COMMIT_SHA`, then run `git push origin refs/tags/vX.Y.Z`.
+   Replace `X.Y.Z` and `COMMIT_SHA` with the release version and commit hash.
+4. Follow **Release packages** for that tag through completion. It tests the
+   installed Node packages, CLI, Python wheels, rebuilt Python source archive,
+   and packed WASM package. It verifies all 18 artifacts before registry uploads.
+5. Confirm the new version is available on npm, PyPI, and crates.io. Check that
+   the GitHub Release includes the CLI downloads and `SHA256SUMS`.
 
-   ```sh
-   git tag v0.1.0
-   git push origin v0.1.0
-   ```
+## Recovery and optional checks
 
-5. Downloadable binaries and checksums appear on the GitHub Release after
-   registry publication succeeds. Versioned packages cannot be overwritten.
-   Rerun failed jobs to finish a partial publication; npm checks matching archive
-   integrity, PyPI skips existing distributions, and Cargo skips existing versions.
-   Never move a published tag or use the same version for changed source.
+If publication fails partway through, rerun the failed jobs on the original
+run. npm checks archive integrity, PyPI skips existing distributions, and Cargo
+skips existing versions. Never move a published tag or reuse a version for
+changed source.
 
-To publish manually instead of relying on the tag-push trigger, select the
-existing `vX.Y.Z` tag as the workflow ref and check **publish**. For example:
+If a tag push did not start a release run, select the existing `vX.Y.Z` tag in
+**Release packages → Run workflow** and check **publish**. Publishing from a
+branch is blocked.
 
-```sh
-gh workflow run release.yml --repo bulkgrid/bulkparse --ref v0.1.0 -f publish=true
-```
-
-For a manual build without publishing, select a branch and leave the input false.
+For **optional** package inspection without publication, select a branch and
+leave **publish** unchecked. This runs the full build matrix and produces a
+`release` artifact with checksums. Reserve it for cases such as testing changes
+to packaging or the workflow itself.
 
 To check GitHub-to-npm authentication for all seven packages without building or
 publishing, run:
@@ -183,12 +177,6 @@ npm run release:pack --prefix bindings/node -- shared
 npm run release:test --prefix bindings/node
 ```
 
-Outputs go to ignored `dist/release/` and `target/release-packages/`. This builds
-only the current host's native package; GitHub's matrix supplies the other hosts.
-
-Implementation validation on macOS ARM64: packed Node addon/CLI installation,
-eleven Node tests, packed WASM installation, Python wheel installation and eight
-binding tests, independent source-archive rebuild and the same eight tests, Cargo
-core-package verification, ten release-gate tests, and Actionlint validation of
-both workflows passed. No registry uploads or remote workflow runs were performed;
-the first manual workflow run must validate the remaining platform builds.
+Outputs go to ignored `dist/release/` and `target/release-packages/`. These
+commands build the current host's native package. The tagged workflow builds
+the other platforms.
