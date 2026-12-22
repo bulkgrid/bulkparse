@@ -16,6 +16,25 @@ pub(super) fn number(value: &Object) -> Result<f64, Error> {
     }
     Ok(n)
 }
+
+// Type 3 Widths are in glyph space. Convert the horizontal displacement
+// (wx, 0) to the thousandths of a text unit used by the other fonts and TJ.
+// The translation in FontMatrix affects the glyph origin, not its advance.
+fn type3_width_scale(doc: &Document, dict: &Dictionary) -> Option<f64> {
+    let matrix = object(doc, dict.get(b"FontMatrix").ok()?)
+        .ok()?
+        .as_array()
+        .ok()?;
+    let mut values = [0.; 6];
+    if matrix.len() != values.len() {
+        return None;
+    }
+    for (out, v) in values.iter_mut().zip(matrix) {
+        *out = number(object(doc, v).ok()?).ok()?;
+    }
+    (values[0] != 0.).then_some(values[0] * 1000.)
+}
+
 struct Width {
     first: u32,
     last: u32,
@@ -36,7 +55,8 @@ pub(super) struct Font {
 impl Font {
     pub fn new(doc: &Document, dict: &Dictionary, ctx: &mut Context<'_>) -> Result<Self, Error> {
         ctx.node()?;
-        let composite = dict.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"Type0");
+        let subtype = dict.get(b"Subtype").and_then(Object::as_name).ok();
+        let composite = subtype == Some(b"Type0");
         let encoding = dict.get(b"Encoding").and_then(Object::as_name).ok();
         let vertical = encoding.is_some_and(|s| s.ends_with(b"-V"));
         let cmap = if let Ok(value) = dict.get(b"ToUnicode") {
@@ -157,12 +177,21 @@ impl Font {
                 .and_then(Object::as_i64)
                 .unwrap_or(0)
                 .max(0) as u32;
-            let numbers = object(doc, w)?
+            let mut numbers = object(doc, w)?
                 .as_array()
                 .map_err(malformed)?
                 .iter()
                 .map(number)
                 .collect::<Result<Vec<_>, _>>()?;
+            if subtype == Some(b"Type3") {
+                if let Some(scale) = type3_width_scale(doc, dict) {
+                    for width in &mut numbers {
+                        *width *= scale;
+                    }
+                } else {
+                    approximate = true;
+                }
+            }
             let last = first
                 .checked_add(numbers.len().saturating_sub(1) as u32)
                 .ok_or_else(|| malformed("font width overflow"))?;
@@ -188,7 +217,7 @@ impl Font {
         // glyph encoding, not ToUnicode (which can substitute accessibility text).
         // Embedded/custom fonts and explicit widths always retain their own metrics.
         let standard_widths = if !composite
-            && dict.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"Type1")
+            && subtype == Some(b"Type1")
             && widths.is_empty()
             && !descriptor.is_some_and(|d| {
                 [b"FontFile".as_slice(), b"FontFile2", b"FontFile3"]

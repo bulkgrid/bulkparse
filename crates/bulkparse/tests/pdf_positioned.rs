@@ -1677,6 +1677,49 @@ fn standard_font_metrics_recover_spaces_and_column_geometry() {
 }
 
 #[test]
+fn type3_font_matrix_preserves_kerned_text_and_positioned_word_gaps() {
+    // The same half-em advance in different glyph coordinate systems.
+    // A truncated matrix should retain ordinary widths with a warning.
+    for (matrix, width, approximate) in [
+        (vec![1., 0., 0., 1., 0., 0.], 0.5, false),
+        (vec![0.002, 0., 0., 0.003, 1., 0.], 250., false),
+        (vec![0.001, 0., 0., 0.001, 0., 0.], 500., false),
+        (vec![1., 0.], 500., true),
+    ] {
+        let mut doc = Document::with_version("1.7");
+        let cmap = doc.add_object(Stream::new(
+            dictionary! {},
+            b"1 begincodespacerange <00> <FF> endcodespacerange
+              6 beginbfchar <01> <0056> <02> <00E5> <03> <0072>
+                            <04> <0073> <05> <006F> <06> <006C> endbfchar"
+                .to_vec(),
+        ));
+        let font = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type3", "ToUnicode" => cmap,
+            "FontMatrix" => matrix.iter().copied().map(Object::Real).collect::<Vec<_>>(),
+            "FirstChar" => 1, "LastChar" => 6, "Widths" => vec![Object::Real(width); 6],
+        });
+        let bytes = finish(
+            doc,
+            dictionary! {"Font" => dictionary! {"F1" => font}}.into(),
+            vec![b"BT /F1 1 Tf 20 0 0 20 40 700 Tm [<01> 40 <02>] TJ
+                  20 0 0 20 59.2 700 Tm [<03> -250 <04> 30 <0506>] TJ ET"
+                .to_vec()],
+        );
+        let result = parse(&bytes);
+        assert_eq!(result.to_markdown().text.trim(), "Vår sol", "{matrix:?}");
+        assert_eq!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "pdf_approximate_metrics"),
+            approximate,
+            "{matrix:?}"
+        );
+    }
+}
+
+#[test]
 fn explicit_widths_override_standard_font_fallback() {
     let mut doc = Document::with_version("1.5");
     let font = doc.add_object(dictionary! {"Type"=>"Font","Subtype"=>"Type1","BaseFont"=>"Times-Roman","FirstChar"=>0,"Widths"=>vec![Object::Integer(1000);256]});
